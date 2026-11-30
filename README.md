@@ -153,6 +153,7 @@ A workflow to automatically build an Android kernel
 | DISABLE_CC_WERROR | <div align="center">✅</div> | Disable CONFIG_CC_WERROR | <div align="center">`false`</div> |
 | ENABLE_PYTHON2 | <div align="center">✅</div> | Many old kernels require python2 to build them | <div align="center">`false`</div> |
 | ENABLE_CCACHE | <div align="center">✅</div> | Enable [ccache](https://ccache.dev) | <div align="center">`false`</div> |
+| BUILD_JOBS | <div align="center">✅</div> | Hard cap on kernel make parallelism (`make -j`, applied to both the Kconfig resolution and the compilation). GitHub-hosted runners have 2-4 vCPUs and a `-j$(nproc)` build of this 4.19 tree OOMs: the linker is killed and `cc1` reports `LLVM ERROR: IO failure on output stream: Broken pipe`. The workflow validates this value (non-numeric or `0` falls back to 2) and clamps it to the runner's CPU count | <div align="center">`2`</div> |
 | REMOVE_UNUSED_PACKAGES| <div align="center">✅</div> | Remove unnecessary packages and free up more disk space for builder | <div align="center">`false`</div> |
 | NEED_DTBO | <div align="center">✅</div> | Upload DTBO | <div align="center">`false`</div> |
 | BUILD_BOOT_IMG | <div align="center">✅</div> | Repack a boot image by replacing the kernel in it with the compiled kernel. The result is uploaded as `<KERNEL_IDENTITY>-boot` / `<KERNEL_IDENTITY>-boot.img` | <div align="center">`false`</div> |

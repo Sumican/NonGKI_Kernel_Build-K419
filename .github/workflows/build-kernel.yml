@@ -124,6 +124,32 @@ jobs:
         echo "TARGET_LABEL=${TARGET_LABEL}" >> $GITHUB_ENV
         echo "DEVICE_PRETTY=$(echo "$DEVICE" | sed 's/^\(.\)/\U\1/')" >> $GITHUB_ENV
 
+    - name: Resolve build parallelism
+      run: |
+        # -j$(nproc) over-subscribes a GitHub-hosted runner for this build: the
+        # 4.19 tree with LTO clang runs several heavy link steps at once, the
+        # linker gets OOM-killed and cc1 then reports
+        # "LLVM ERROR: IO failure on output stream: Broken pipe", followed by
+        # "make: *** [Makefile:153: sub-make] Error 2".
+        # BUILD_JOBS comes from the target config (config-*.env) and is the hard
+        # cap for every kernel make invocation; it is validated here so a typo
+        # cannot leave the build unbounded, and clamped to the runner CPU count
+        # so a large value cannot thrash the machine.
+        CPU_COUNT=$(nproc --all)
+        JOBS="${BUILD_JOBS:-2}"
+        case "$JOBS" in
+            ''|*[!0-9]*|0)
+                echo "BUILD_JOBS='${BUILD_JOBS}' is not a positive integer; using 2"
+                JOBS=2
+                ;;
+        esac
+        if [ "$JOBS" -gt "$CPU_COUNT" ]; then
+            echo "BUILD_JOBS=$JOBS exceeds the $CPU_COUNT runner CPU(s); clamping"
+            JOBS="$CPU_COUNT"
+        fi
+        echo "BUILD_JOBS=$JOBS" >> $GITHUB_ENV
+        echo "Kernel build parallelism: -j$JOBS (runner CPUs: $CPU_COUNT)"
+
     - name: Check if old Android build
       if: contains(matrix.target, 'old')
       run: |
@@ -554,22 +580,22 @@ jobs:
         # Resolve Kconfig with the exact same compiler/tool arguments used for compilation.
         # This prevents --syncconfig from discovering compiler-dependent (NEW) symbols mid-build.
         if [ "${{ env.USE_GCC }}" = "true" ]; then
-            make O=out ARCH=${{ env.KERNEL_ARCH }} CC=gcc ${{ env.EXTRA_CMDS }} olddefconfig
+            make -j"$BUILD_JOBS" O=out ARCH=${{ env.KERNEL_ARCH }} CC=gcc ${{ env.EXTRA_CMDS }} olddefconfig
         else
-            make O=out ARCH=${{ env.KERNEL_ARCH }} CC=clang ${{ env.EXTRA_CMDS }} olddefconfig
+            make -j"$BUILD_JOBS" O=out ARCH=${{ env.KERNEL_ARCH }} CC=clang ${{ env.EXTRA_CMDS }} olddefconfig
         fi
 
         if [ "${{ env.ENABLE_CCACHE }}" = "true" ]; then
             if [ "${{ env.USE_GCC }}" = "true" ]; then
-                make -j$(nproc --all) CC="ccache gcc" O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
+                make -j"$BUILD_JOBS" CC="ccache gcc" O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
             else
-                make -j$(nproc --all) CC="ccache clang" O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
+                make -j"$BUILD_JOBS" CC="ccache clang" O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
             fi
         else
             if [ "${{ env.USE_GCC }}" = "true" ]; then
-                make -j$(nproc --all) CC=gcc O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
+                make -j"$BUILD_JOBS" CC=gcc O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
             else
-                make -j$(nproc --all) CC=clang O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
+                make -j"$BUILD_JOBS" CC=clang O=out ARCH=${{ env.KERNEL_ARCH }} ${{ env.EXTRA_CMDS }}
             fi
         fi
 
