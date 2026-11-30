@@ -1,0 +1,62 @@
+FinaSU v1.8.0 against a Linux 4.19 kernel: task_work_add() argument form.
+
+4.19 declares
+
+    int task_work_add(struct task_struct *task, struct callback_head *work,
+                      bool notify);
+
+where @notify=true means "run the callback when the task next returns to
+userspace" - the same intent as the TWA_RESUME enum value that 5.8 introduced
+and that FinaSU passes. Those enum constants (TWA_RESUME / TWA_SIGNAL /
+TWA_NONE) do not exist in 4.19, so the four call sites here do not compile
+against it. Passing true is the direct 4.19 equivalent of TWA_RESUME and
+changes nothing else about the calls.
+
+Nothing else in these files is touched. This patch is mechanical: no control
+flow, locking or lifetime is altered, and no other 4.19 API gap is addressed
+here (see the build report for what still blocks a 4.19 build).
+
+--- a/kernel/manager/dynamic_manager.c
++++ b/kernel/manager/dynamic_manager.c
+@@ -637,7 +637,7 @@
+         goto put_task;
+     }
+     cb->func = do_persist_dynamic_manager;
+-    if (task_work_add(tsk, cb, TWA_RESUME)) {
++    if (task_work_add(tsk, cb, true)) {
+         kfree(cb);
+         pr_warn("dynamic_manager: add task_work failed\n");
+     }
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -53,7 +53,7 @@
+         cb = kzalloc(sizeof(*cb), GFP_KERNEL);
+         if (cb) {
+             cb->func = ksu_track_throne_tw_func;
+-            if (!task_work_add(current, cb, TWA_RESUME))
++            if (!task_work_add(current, cb, true))
+                 return;
+             kfree(cb);
+         }
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -462,7 +462,7 @@
+         goto put_task;
+     }
+     cb->func = do_persistent_allow_list;
+-    if (task_work_add(tsk, cb, TWA_RESUME)) {
++    if (task_work_add(tsk, cb, true)) {
+         kfree(cb);
+         pr_warn("save_allow_list add task_work failed\n");
+     }
+--- a/kernel/supercall/supercall.c
++++ b/kernel/supercall/supercall.c
+@@ -131,7 +131,7 @@
+         tw->outp = (int __user *)arg4;
+         tw->cb.func = ksu_install_fd_tw_func;
+ 
+-        if (task_work_add(current, &tw->cb, TWA_RESUME)) {
++        if (task_work_add(current, &tw->cb, true)) {
+             kfree(tw);
+             pr_warn("install fd add task_work failed\n");
+         }

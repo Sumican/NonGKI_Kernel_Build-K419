@@ -1,0 +1,113 @@
+Add the path-based mount helpers that this 4.19 tree is missing.
+
+FinaSU (like every KernelSU-derived driver) resolves a struct path itself and
+then mounts or unmounts it, but Linux gained the path-based entry points for
+that later than 4.19:
+
+  - path_umount(struct path *, int flags)                        - added in 5.9
+  - path_mount(dev, struct path *, type, flags, data)            - added in 5.6
+
+This tree has neither. It does have every internal routine they are built on,
+so both are added here as thin wrappers over code that already exists in
+fs/namespace.c:
+
+  - path_umount() performs the same checks as ksys_umount() below it, then
+    calls the static do_umount() exactly as that syscall does.
+  - path_mount() implements only the mount-propagation form, because that is
+    the only form the driver uses: path_mount(NULL, path, NULL,
+    MS_PRIVATE | MS_REC, NULL) is "mount --make-rprivate <path>", which this
+    tree implements in do_change_type(). Any other combination returns
+    -EINVAL instead of acting differently from upstream 5.6+ in silence.
+
+Neither function is exported (the driver is built in, so symbol resolution is
+in-tree), and nothing else in the tree changes apart from the two prototypes.
+diff --git a/fs/namespace.c b/fs/namespace.c
+index cac1491..6df522a 100644
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -2894,6 +2894,71 @@ char *copy_mount_string(const void __user *data)
+  * Therefore, if this magic number is present, it carries no information
+  * and must be discarded.
+  */
++
++/*
++ * 4.19 backport of the path-based unmount helper that Linux 5.9 added.
++ * The in-tree root driver unmounts a path it has already resolved, which
++ * 4.19 only supports through the umount(2) path-name entry point. This
++ * performs the same checks as ksys_umount() below, minus the path lookup,
++ * and then calls do_umount() exactly as that syscall does.
++ */
++int path_umount(struct path *path, int flags)
++{
++	struct mount *mnt;
++	int retval;
++
++	if (!path)
++		return -EINVAL;
++
++	if (flags & ~(MNT_FORCE | MNT_DETACH | MNT_EXPIRE | UMOUNT_NOFOLLOW))
++		return -EINVAL;
++
++	if (!may_mount())
++		return -EPERM;
++
++	mnt = real_mount(path->mnt);
++	retval = -EINVAL;
++	if (path->dentry != path->mnt->mnt_root)
++		return retval;
++	if (!check_mnt(mnt))
++		return retval;
++	if (mnt->mnt.mnt_flags & MNT_LOCKED)
++		return retval;
++
++	retval = -EPERM;
++	if ((flags & MNT_FORCE) && !capable(CAP_SYS_ADMIN))
++		return retval;
++
++	return do_umount(mnt, flags);
++}
++
++/*
++ * 4.19 backport of the path-based mount helper that Linux 5.6 added.
++ * Only the mount-propagation form is implemented, which is the only form the
++ * in-tree root driver uses ("mount --make-rprivate <path>"); a struct path
++ * cannot express the path-name based mount(2) operations without redoing the
++ * lookup that 5.6+ factored out. Unsupported combinations fail with -EINVAL.
++ */
++int path_mount(const char *dev_name, struct path *path, const char *type_page,
++	       unsigned long flags, void *data_page)
++{
++	if (!path)
++		return -EINVAL;
++
++	if ((flags & MS_MGC_MSK) == MS_MGC_VAL)
++		flags &= ~MS_MGC_MSK;
++
++	if (flags & MS_NOUSER)
++		return -EINVAL;
++
++	if (!may_mount())
++		return -EPERM;
++
++	if (!(flags & (MS_SHARED | MS_PRIVATE | MS_SLAVE | MS_UNBINDABLE)))
++		return -EINVAL;
++
++	return do_change_type(path, flags);
++}
+ long do_mount(const char *dev_name, const char __user *dir_name,
+ 		const char *type_page, unsigned long flags, void *data_page)
+ {
+diff --git a/include/linux/mount.h b/include/linux/mount.h
+index 538b74b..b56896b 100644
+--- a/include/linux/mount.h
++++ b/include/linux/mount.h
+@@ -115,4 +115,9 @@ extern unsigned int sysctl_mount_max;
+ 
+ extern bool path_is_mountpoint(const struct path *path);
+ 
++extern int path_umount(struct path *path, int flags);
++extern int path_mount(const char *dev_name, struct path *path,
++		      const char *type_page, unsigned long flags,
++		      void *data_page);
++
+ #endif /* _LINUX_MOUNT_H */

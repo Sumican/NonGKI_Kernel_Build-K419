@@ -30,6 +30,21 @@ on:
         required: true
         default: true
         type: boolean
+      build_finasu:
+        description: 'Build FinaSU A13+'
+        required: true
+        default: true
+        type: boolean
+      build_finasu_old:
+        description: 'Build FinaSU A11+'
+        required: true
+        default: false
+        type: boolean
+      build_base:
+        description: 'Build plain NotAlice kernel (no root solution)'
+        required: true
+        default: false
+        type: boolean
 
 jobs:
   generate-build-matrix:
@@ -46,6 +61,9 @@ jobs:
           if [[ "${{ github.event.inputs.build_ksun_old }}" == "true" ]]; then targets+=("ksun-old"); fi
           if [[ "${{ github.event.inputs.build_xxksu }}" == "true" ]]; then targets+=("xxksu"); fi
           if [[ "${{ github.event.inputs.build_xxksu_old }}" == "true" ]]; then targets+=("xxksu-old"); fi
+          if [[ "${{ github.event.inputs.build_finasu }}" == "true" ]]; then targets+=("finasu"); fi
+          if [[ "${{ github.event.inputs.build_finasu_old }}" == "true" ]]; then targets+=("finasu-old"); fi
+          if [[ "${{ github.event.inputs.build_base }}" == "true" ]]; then targets+=("base"); fi
           json=$(printf '%s\n' "${targets[@]}" | jq -R . | jq -s '{target: .}')
           echo "matrix<<EOF" >> $GITHUB_OUTPUT
           echo "$json" >> $GITHUB_OUTPUT
@@ -87,6 +105,24 @@ jobs:
         else
             echo "ANDROID_TAG=[A13+]" >> $GITHUB_ENV
         fi
+        case "${{ matrix.target }}" in
+            *-old) echo "TARGET_SUFFIX=-old" >> $GITHUB_ENV ;;
+            *)     echo "TARGET_SUFFIX=" >> $GITHUB_ENV ;;
+        esac
+        # Artifact names must be unique per matrix job: upload-artifact rejects a
+        # second artifact that reuses an existing name in the same run, and this
+        # workflow normally builds several targets together. TARGET_CONFIG_FILENAME
+        # is already stripped of "-old", so the label maps on the plain target name
+        # and TARGET_SUFFIX keeps the A13+/A11+ distinction separate.
+        case "$TARGET_CONFIG_FILENAME" in
+            base)   TARGET_LABEL=Base ;;
+            finasu) TARGET_LABEL=FinaSU ;;
+            ksun)   TARGET_LABEL=KSUN ;;
+            xxksu)  TARGET_LABEL=xxksu ;;
+            *)      TARGET_LABEL="$TARGET_CONFIG_FILENAME" ;;
+        esac
+        echo "TARGET_LABEL=${TARGET_LABEL}" >> $GITHUB_ENV
+        echo "DEVICE_PRETTY=$(echo "$DEVICE" | sed 's/^\(.\)/\U\1/')" >> $GITHUB_ENV
 
     - name: Check if old Android build
       if: contains(matrix.target, 'old')
@@ -229,21 +265,113 @@ jobs:
       if: env.BUILD_BOOT_IMG == 'true'
       run: |
         cd $GITHUB_WORKSPACE/kernel_workspace
-        wget -nv -O boot-source.img ${{ env.SOURCE_BOOT_IMAGE }}
-        if [ -f boot-source.img ]; then
-            echo "FORMAT_MKBOOTING=$(echo `tools/unpack_bootimg.py --boot_img=boot-source.img --format mkbootimg`)" >> $GITHUB_ENV
-            echo "HAVE_SOURCE_BOOT_IMAGE=true" >> $GITHUB_ENV
+        SOURCE="${{ env.SOURCE_BOOT_IMAGE }}"
+        if [ -z "$SOURCE" ]; then
+            echo "BUILD_BOOT_IMG is true but SOURCE_BOOT_IMAGE is empty"
+            exit 1
         fi
+        # Accept either an http(s) URL or a path inside this build repository.
+        # The repository path is how a stock dump is supplied without hosting it
+        # elsewhere; the network example URL is not a valid device boot image.
+        case "$SOURCE" in
+            http://*|https://*|ftp://*)
+                wget -nv -O boot-source.img "$SOURCE"
+                ;;
+            *)
+                LOCAL_SOURCE="$GITHUB_WORKSPACE/${SOURCE#./}"
+                if [ ! -f "$LOCAL_SOURCE" ]; then
+                    echo "Stock boot image not found: $LOCAL_SOURCE"
+                    echo "Place the exact stock boot.img there, or point SOURCE_BOOT_IMAGE at a URL."
+                    exit 1
+                fi
+                cp "$LOCAL_SOURCE" boot-source.img
+                ;;
+        esac
+        if [ ! -s boot-source.img ]; then
+            echo "Stock boot image is empty or was not downloaded"
+            exit 1
+        fi
+        FORMAT_MKBOOTING=$(tools/unpack_bootimg.py --boot_img=boot-source.img --format mkbootimg 2>/dev/null)
+        if [ -z "$FORMAT_MKBOOTING" ]; then
+            echo "Could not derive mkbootimg arguments from the stock boot image"
+            exit 1
+        fi
+        echo "FORMAT_MKBOOTING=$FORMAT_MKBOOTING" >> $GITHUB_ENV
+        echo "HAVE_SOURCE_BOOT_IMAGE=true" >> $GITHUB_ENV
 
     - name: Setup KernelSU
       if: env.ENABLE_KERNELSU == 'true'
       run: |
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         curl -LSs "$KERNELSU_SETUP_SOURCE" | bash -s ${{ env.KERNELSU_TAG }}
-        KSU_VERSION="_$(cd $(echo "$KERNELSU_SETUP_SOURCE" | cut -d/ -f5) || cd KernelSU && expr $(git rev-list --count HEAD) + 10200)"
-        echo "UPLOADNAME=-KernelSU-${{ matrix.target }}$KSU_VERSION" >> $GITHUB_ENV
+        # FinaSU clones into ./FinaSU, KernelSU-Next clones into ./KernelSU.
+        # Resolve whichever directory exists instead of assuming the org name.
+        KSU_LABEL="${KSU_ARTIFACT_LABEL:-KernelSU}"
+        KSU_VERSION=""
+        KSU_DIR=""
+        for dir in $(echo "$KERNELSU_SETUP_SOURCE" | cut -d/ -f5) FinaSU KernelSU; do
+            if [ -d "$dir" ]; then
+                KSU_DIR="$dir"
+                KSU_VERSION="_$(expr $(git -C "$dir" rev-list --count HEAD) + 10200)"
+                break
+            fi
+        done
+        echo "KSU_DIR=$KSU_DIR" >> $GITHUB_ENV
+        echo "UPLOADNAME=-${KSU_LABEL}-${{ matrix.target }}$KSU_VERSION" >> $GITHUB_ENV
         if [ ${{ env.KSU_REVERT }} = true ]; then
             git apply $GITHUB_WORKSPACE/patches/KSU_REVERT.patch
+        fi
+        # Kernel-side prerequisite for the FinaSU 4.19 port: this tree predates
+        # path_umount() (5.9) and path_mount() (5.6), which the driver calls.
+        # The backport is applied to the kernel before configuration/compilation.
+        if [ "${{ env.FINASU_4.19_COMPAT }}" = true ]; then
+            git apply $GITHUB_WORKSPACE/patches/KERNEL_VFS_COMPAT_4.19.patch
+        fi
+        # FinaSU v1.8.0 targets newer kernels; this patch only rewrites the
+        # APIs that 4.19 does not provide, and is applied to the FinaSU clone.
+        if [ "${{ env.FINASU_4.19_COMPAT }}" = true ]; then
+            if [ -z "$KSU_DIR" ]; then
+                echo "KernelSU/FinaSU directory was not found; cannot apply the 4.19 compat patch"
+                exit 1
+            fi
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_COMPAT.patch
+        fi
+
+    - name: Prepare in-tree root driver slot for FinaSU
+      if: env.FINASU_BUILTIN == 'true'
+      run: |
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        # This tree ships its own BakaSU driver (drivers/bakasu), which claims
+        # CONFIG_KSU as well. Leaving it in place would register a duplicate
+        # Kconfig symbol and link a second root driver with the same symbols.
+        if [ "${{ env.FINASU_DROP_BAKASU }}" = true ]; then
+            sed -i '/bakasu\//d' drivers/Makefile
+            sed -i '/drivers\/bakasu\/Kconfig/d' drivers/Kconfig
+            if grep -q 'bakasu' drivers/Makefile || grep -q 'drivers/bakasu/Kconfig' drivers/Kconfig; then
+                echo "BakaSU driver slot was not cleaned up"
+                exit 1
+            fi
+        fi
+        # fs/exec.c, fs/open.c, fs/stat.c and kernel/reboot.c carry BakaSU
+        # manual-hook call sites (ksu_handle_*) guarded only by CONFIG_KSU.
+        # FinaSU hooks the syscall layer through the sys_enter tracepoint
+        # instead and provides no such symbols, so those call sites must not be
+        # compiled in: gate them behind the BakaSU-only symbol, which the FinaSU
+        # Kconfig does not define.
+        # The file list is derived from the call sites themselves rather than
+        # assumed, and only the #ifdef CONFIG_KSU lines in those files are
+        # rewritten - every other CONFIG_KSU block in the tree is left intact.
+        if [ "${{ env.FINASU_GATE_TREE_KSU_HOOKS }}" = true ]; then
+            HOOK_FILES=$(git grep -l -e 'ksu_handle_' -- '*.c' '*.h' ':!drivers/bakasu/*' || true)
+            if [ -z "$HOOK_FILES" ]; then
+                echo "No ksu_handle_* call sites found; nothing to gate"
+            fi
+            for hook_file in $HOOK_FILES; do
+                sed -i 's/^[[:space:]]*#ifdef CONFIG_KSU$/#if defined(CONFIG_KSU) \&\& defined(CONFIG_KSU_MANUAL_HOOK)/' "$hook_file"
+                echo "Gated CONFIG_KSU blocks that declare/call ksu_handle_*: $hook_file"
+            done
+            echo "Remaining #ifdef CONFIG_KSU lines (informational):"
+            git grep -n -e '#ifdef CONFIG_KSU' -- '*.c' '*.h' ':!drivers/bakasu/*' || echo "None"
         fi
 
     - name: Setup Configuration for kernel
@@ -257,7 +385,7 @@ jobs:
             echo "Missing base config: $BASE_CONFIG"
             exit 1
         fi
-        if [ ! -f "$DEVICE_CONFIG" ]; then
+        if [ -n "${{ env.KERNEL_CONFIG_FRAGMENT_DIR }}" ] && [ ! -f "$DEVICE_CONFIG" ]; then
             echo "Missing device config: $DEVICE_CONFIG"
             exit 1
         fi
@@ -266,9 +394,27 @@ jobs:
         echo "Device fragment: $DEVICE_CONFIG"
 
         # 4.19 uses a common MT6768 base config plus the device-specific fragment.
-        ./scripts/kconfig/merge_config.sh -m -O out "$BASE_CONFIG" "$DEVICE_CONFIG"
+        # A self-contained defconfig (KERNEL_CONFIG_FRAGMENT_DIR empty) needs no merge.
+        if [ -n "${{ env.KERNEL_CONFIG_FRAGMENT_DIR }}" ]; then
+            ./scripts/kconfig/merge_config.sh -m -O out "$BASE_CONFIG" "$DEVICE_CONFIG"
+        else
+            ./scripts/kconfig/merge_config.sh -m -O out "$BASE_CONFIG"
+        fi
 
         CONFIG_FILE="$GITHUB_WORKSPACE/kernel_workspace/android-kernel/out/.config"
+
+        # Kernel identity. CONFIG_LOCALVERSION is the supported Kconfig mechanism:
+        # it becomes the "-<string>" suffix of `uname -r`. The vendor defconfigs in
+        # this tree carry their own value ("-Skyron" / "-EsTehAnget"), so it is
+        # replaced rather than appended to.
+        if [ -n "${{ env.KERNEL_LOCALVERSION }}" ]; then
+            if grep -q '^CONFIG_LOCALVERSION=' "$CONFIG_FILE"; then
+                sed -i "s|^CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"${{ env.KERNEL_LOCALVERSION }}\"|" "$CONFIG_FILE"
+            else
+                echo "CONFIG_LOCALVERSION=\"${{ env.KERNEL_LOCALVERSION }}\"" >> "$CONFIG_FILE"
+            fi
+            sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' "$CONFIG_FILE"
+        fi
 
         if [ "${{ env.ENABLE_KERNELSU }}" = true ]; then
             if [ "${{ env.KSU_HOOKS_PATCH }}" = true ]; then
@@ -285,6 +431,32 @@ jobs:
                 echo 'CONFIG_HAVE_KPROBES=y' >> "$CONFIG_FILE"
                 echo 'CONFIG_KPROBE_EVENTS=y' >> "$CONFIG_FILE"
             fi
+        fi
+
+        if [ "${{ env.FINASU_BUILTIN }}" = true ]; then
+            # FinaSU built-in mode refuses to build without CONFIG_KALLSYMS_ALL
+            # (runtime symbol lookup for sys_call_table) and needs the syscall
+            # tracepoints reachable through KPROBES on a non-GKI kernel.
+            # CONFIG_FTRACE pulls in CONFIG_TRACING -> CONFIG_TRACEPOINTS, which
+            # is what makes register_trace_sys_enter() a real registration instead
+            # of the tracepoint.h no-op stub; the vendor defconfig enables no
+            # tracing infrastructure at all.
+            # SELinux is asserted explicitly: security/Kconfig declares
+            # "config SECURITY ... default n" and security/selinux/Kconfig
+            # "default n", and neither vendor/mt6768_defconfig nor
+            # vendor/selene.config sets either of them. FinaSU compiles its
+            # selinux/ objects unconditionally, and an Android userspace on this
+            # device expects SELinux, so leaving it unset breaks the link.
+            sed -i 's/^# CONFIG_KALLSYMS is not set/CONFIG_KALLSYMS=y/' "$CONFIG_FILE"
+            sed -i 's/^# CONFIG_KALLSYMS_ALL is not set/CONFIG_KALLSYMS_ALL=y/' "$CONFIG_FILE"
+            for requirement in CONFIG_KSU=y CONFIG_KALLSYMS=y CONFIG_KALLSYMS_ALL=y CONFIG_KPROBES=y CONFIG_EXT4_FS=y CONFIG_FTRACE=y CONFIG_SECURITY=y CONFIG_SECURITY_SELINUX=y CONFIG_AUDIT=y CONFIG_AUDITSYSCALL=y; do
+                requirement_key="${requirement%%=*}"
+                if grep -q "^${requirement_key}=" "$CONFIG_FILE"; then
+                    sed -i "s|^${requirement_key}=.*|${requirement}|" "$CONFIG_FILE"
+                else
+                    echo "$requirement" >> "$CONFIG_FILE"
+                fi
+            done
         fi
 
         if [ "${{ env.ADD_OVERLAYFS_CONFIG }}" = true ]; then
@@ -367,8 +539,14 @@ jobs:
             echo "Toolchain not selected"
             exit 1
         fi
-        export KBUILD_BUILD_HOST=Github-Action
-        export KBUILD_BUILD_USER=$(echo ${{ github.actor }} | tr A-Z a-z)
+        export KBUILD_BUILD_HOST="${{ env.KERNEL_BUILD_HOST }}"
+        if [ -z "$KBUILD_BUILD_HOST" ]; then
+            export KBUILD_BUILD_HOST=Github-Action
+        fi
+        export KBUILD_BUILD_USER="${{ env.KERNEL_BUILD_USER }}"
+        if [ -z "$KBUILD_BUILD_USER" ]; then
+            export KBUILD_BUILD_USER=$(echo ${{ github.actor }} | tr A-Z a-z)
+        fi
         if [ -n "${{ env.KSU_EXPECTED_SIZE }}" ] && [ -n "${{ env.KSU_EXPECTED_HASH }}" ]; then
           export KSU_EXPECTED_SIZE=${{ env.KSU_EXPECTED_SIZE }}
           export KSU_EXPECTED_HASH=${{ env.KSU_EXPECTED_HASH }}
@@ -457,10 +635,69 @@ jobs:
             rm AnyKernel3.zip
         fi
         cp android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }} AnyKernel3/
-        if [ ${{ env.CHECK_DTBO_IS_OK }} = true ]; then
+        if [ "${{ env.CHECK_DTBO_IS_OK }}" = "true" ]; then
             cp android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/dtbo.img AnyKernel3/
         fi
         rm -rf AnyKernel3/.git* AnyKernel3/README.md
+        # The installer banner is part of the flashed package identity.
+        if [ -n "${{ env.ANYKERNEL3_KERNEL_STRING }}" ]; then
+            sed -i "s|^kernel.string=.*|kernel.string=${{ env.ANYKERNEL3_KERNEL_STRING }}|" AnyKernel3/anykernel.sh
+        fi
+        # Opt-in device guard. The shockwave branch ships do.devicecheck=0 and
+        # lists merlin/lancelot/selene, so as shipped the zip flashes onto any
+        # device. When ANYKERNEL3_DEVICECHECK is set, turn the check on and
+        # narrow the accepted list to this build's own device only.
+        if [ "${{ env.ANYKERNEL3_DEVICECHECK }}" = "true" ]; then
+            sed -i 's|^do\.devicecheck=.*|do.devicecheck=1|' AnyKernel3/anykernel.sh
+            sed -i '/^device\.name[0-9]*=/d' AnyKernel3/anykernel.sh
+            sed -i "s|^do\.devicecheck=.*|&\ndevice.name1=${{ env.DEVICE }}|" AnyKernel3/anykernel.sh
+            DEVICE_NAME_COUNT=$(grep -c '^device\.name[0-9]*=' AnyKernel3/anykernel.sh || true)
+            DEVICE_NAME_VALUE=$(sed -n 's/^device\.name1=//p' AnyKernel3/anykernel.sh)
+            if [ "$DEVICE_NAME_COUNT" != "1" ] || [ "$DEVICE_NAME_VALUE" != "${{ env.DEVICE }}" ]; then
+                echo "FATAL: AnyKernel3 device guard rewrite failed"
+                grep -nE '^(do\.devicecheck=|device\.name)' AnyKernel3/anykernel.sh || true
+                exit 1
+            fi
+            echo "AnyKernel3 device guard in effect:"
+            grep -nE '^(do\.devicecheck=|device\.name)' AnyKernel3/anykernel.sh
+        fi
+        # Package the installer ourselves. Uploading the directory makes the
+        # artifact service re-zip it, which drops file modes and leaves
+        # update-binary non-executable, so recovery cannot run it. Only
+        # update-binary needs 0755: ak3-core.sh is sourced by the shell,
+        # anykernel.sh is run as `ash anykernel.sh`, and the AK3 core re-chmods
+        # tools/ and bin/ inside $AKHOME at install time.
+        chmod 755 AnyKernel3/META-INF/com/google/android/update-binary
+        chmod 644 AnyKernel3/anykernel.sh AnyKernel3/tools/ak3-core.sh
+        ANYZIP="${{ env.KERNEL_IDENTITY != '' && format('{0}-{1}{2}-{3}.zip', env.KERNEL_IDENTITY, env.DEVICE_PRETTY, env.TARGET_SUFFIX, env.TARGET_LABEL) || format('AnyKernel3-{0}.zip', env.DEVICE) }}"
+        rm -f "$ANYZIP"
+        # Globbing inside the directory (not `.`) keeps the installer entries at
+        # the archive root without a "./" prefix, which recovery installers
+        # look for by exact name.
+        ( cd AnyKernel3 && zip -r -9 "$GITHUB_WORKSPACE/kernel_workspace/$ANYZIP" * )
+        if [ ! -f "$ANYZIP" ]; then
+            echo "FATAL: $ANYZIP was not created"
+            exit 1
+        fi
+        if zipinfo -1 "$ANYZIP" | grep -q '^\./'; then
+            echo "FATAL: $ANYZIP has ./ prefixed entries"
+            exit 1
+        fi
+        # The archive is the deliverable, so prove the updater is executable inside it.
+        UPDATE_BINARY_ENTRY=$(zipinfo -l "$ANYZIP" | awk '$NF=="META-INF/com/google/android/update-binary"' || true)
+        case "$UPDATE_BINARY_ENTRY" in
+            -rwxr-xr-x*) echo "update-binary inside $ANYZIP: executable" ;;
+            *)
+                echo "FATAL: update-binary is not executable inside $ANYZIP"
+                echo "got: ${UPDATE_BINARY_ENTRY:-<entry missing>}"
+                exit 1
+                ;;
+        esac
+        echo "AnyKernel3 zip: $ANYZIP"
+        echo "$UPDATE_BINARY_ENTRY"
+        zipinfo -l "$ANYZIP" | head -n 40
+        echo "ANYKERNEL3_ZIP_FILE=$ANYZIP" >> $GITHUB_ENV
+        echo "ANYKERNEL3_ZIP_PATH=$GITHUB_WORKSPACE/kernel_workspace/$ANYZIP" >> $GITHUB_ENV
 
     - name: Make boot image
       if: env.HAVE_SOURCE_BOOT_IMAGE == 'true' && env.CHECK_FILE_IS_OK == 'true'
@@ -469,12 +706,19 @@ jobs:
         tools/unpack_bootimg.py --boot_img boot-source.img
         cp android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }} out/kernel
         tools/mkbootimg.py ${{ env.FORMAT_MKBOOTING }} -o boot.img
-        if [ -f boot.img ]; then
-            echo "MAKE_BOOT_IMAGE_IS_OK=true" >> $GITHUB_ENV
-        else
+        if [ ! -f boot.img ]; then
             echo "Boot image is empty"
             exit 1
         fi
+        if [ -n "${{ env.KERNEL_IDENTITY }}" ]; then
+            cp boot.img "${{ env.KERNEL_IDENTITY }}-boot${{ env.TARGET_SUFFIX }}-${{ env.TARGET_LABEL }}.img"
+            echo "BOOT_IMAGE_FILE=${{ env.KERNEL_IDENTITY }}-boot${{ env.TARGET_SUFFIX }}-${{ env.TARGET_LABEL }}.img" >> $GITHUB_ENV
+            echo "BOOT_IMAGE_ARTIFACT=${{ env.KERNEL_IDENTITY }}-boot${{ env.TARGET_SUFFIX }}-${{ env.TARGET_LABEL }}" >> $GITHUB_ENV
+        else
+            echo "BOOT_IMAGE_FILE=boot.img" >> $GITHUB_ENV
+            echo "BOOT_IMAGE_ARTIFACT=boot${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}${{ env.TARGET_SUFFIX }}-${{ env.TARGET_LABEL }}-${{ env.BUILD_TIME }}" >> $GITHUB_ENV
+        fi
+        echo "MAKE_BOOT_IMAGE_IS_OK=true" >> $GITHUB_ENV
 
     - name: Export kernel name from defconfig
       run: |
@@ -485,29 +729,29 @@ jobs:
         echo "KERNEL_LOCALVERSION=${KERNEL_NAME}" >> $GITHUB_ENV
 
     - name: Upload AnyKernel3
-      if: env.CHECK_FILE_IS_OK == 'true'
+      if: env.USE_ANYKERNEL3 == 'true' && env.CHECK_FILE_IS_OK == 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: ${{ env.ANDROID_TAG }}${{ env.KERNEL_LOCALVERSION }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-        path: kernel_workspace/AnyKernel3/*
+        name: ${{ env.KERNEL_IDENTITY != '' && format('{0}-{1}{2}-{3}-flashable', env.KERNEL_IDENTITY, env.DEVICE_PRETTY, env.TARGET_SUFFIX, env.TARGET_LABEL) || format('{0}{1}-{2}{3}-{4}-{5}-flashable', env.ANDROID_TAG, env.KERNEL_LOCALVERSION, env.DEVICE, env.TARGET_SUFFIX, env.TARGET_LABEL, env.BUILD_TIME) }}
+        path: ${{ env.ANYKERNEL3_ZIP_PATH }}
 
     - name: Upload Kernel Image
       if: env.CHECK_FILE_IS_OK == 'true'
       uses: actions/upload-artifact@v6
       with:        
-        name: ${{ env.KERNEL_IMAGE_NAME }}${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+        name: ${{ env.KERNEL_IDENTITY != '' && format('{0}-{1}{2}-{3}-{4}', env.KERNEL_IDENTITY, env.DEVICE_PRETTY, env.TARGET_SUFFIX, env.TARGET_LABEL, env.KERNEL_IMAGE_NAME) || format('{0}{1}{2}-{3}{4}-{5}-{6}', env.KERNEL_IMAGE_NAME, env.LOCALVERSION, env.UPLOADNAME, env.DEVICE, env.TARGET_SUFFIX, env.TARGET_LABEL, env.BUILD_TIME) }}
         path: kernel_workspace/android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
 
     - name: Upload DTBO image
       if: env.CHECK_DTBO_IS_OK == 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: dtbo-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+        name: dtbo-${{ env.DEVICE }}${{ env.TARGET_SUFFIX }}-${{ env.TARGET_LABEL }}-${{ env.BUILD_TIME }}
         path: kernel_workspace/android-kernel/out/arch/${{ env.KERNEL_ARCH }}/boot/dtbo.img
 
     - name: Upload boot image
       if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
       uses: actions/upload-artifact@v6
       with:
-        name: boot${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
-        path: kernel_workspace/boot.img
+        name: ${{ env.BOOT_IMAGE_ARTIFACT }}
+        path: kernel_workspace/${{ env.BOOT_IMAGE_FILE }}

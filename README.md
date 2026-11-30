@@ -1,5 +1,5 @@
 <div align="start">
-  <h1>Kernel Build Action for Lancelot & Merlin</h1>
+  <h1>Kernel Build Action for Lancelot, Merlin & Selene</h1>
   <h3><i>Powered By GitHub Actions</i></h3>
 </div>
 
@@ -61,7 +61,7 @@ A workflow to automatically build an Android kernel
 ## Options Guide
 
 > [!NOTE]
-> All options are located in [config.env](config.env)
+> Every workflow target reads its own env file: [config-ksun.env](config-ksun.env) for `ksun`/`ksun-old`, [config-xxksu.env](config-xxksu.env) for `xxksu`/`xxksu-old`, [config-finasu.env](config-finasu.env) for `finasu`/`finasu-old` and [config-base.env](config-base.env) for `base`. The `-old` targets load the same file as their A13+ counterpart (`-old` is stripped before the filename is built) and only differ by `TARGET_SUFFIX`/`ANDROID_TAG`.
 
 | Base section options | Optional | Description | Example value |
 |---------------------|----------|-------------|----------------|
@@ -69,6 +69,17 @@ A workflow to automatically build an Android kernel
 | KERNEL_SOURCE_BRANCH | <div align="center">❌</div> | Branch name of kernel repository | <div align="center">`kernel-tree`</div> |
 | KERNEL_ARCH | <div align="center">❌</div> | The Linux kernel architecture | <div align="center">`arm64`</div> |
 | KERNEL_IMAGE_NAME | <div align="center">❌</div> | Format of the kernel image for flashable AnyKernel3 zip | <div align="center">`Image.gz-dtb`</div> |
+| KERNEL_CONFIG_BASE | <div align="center">❌</div> | Base defconfig path under `arch/<arch>/configs` | `vendor/mt6768_defconfig` |
+| KERNEL_CONFIG_FRAGMENT_DIR | <div align="center">❌</div> | Directory holding the device fragment, from which `$(DEVICE).config` is merged over the base. Leave empty to use the base defconfig alone | <div align="center">`vendor`</div> |
+
+<br>
+
+| Identity section options | Optional | Description | Example value |
+|--------------------------|----------|-------------|---------------|
+| KERNEL_IDENTITY | <div align="center">✅</div> | Name stamped on the uploaded artifacts: `<identity>-<Device><suffix>-<label>-Image.gz-dtb`, `<identity>-<Device><suffix>-<label>-flashable` (holding `<identity>-<Device><suffix>-<label>.zip`) and `<identity>-boot<suffix>-<label>`. `<label>` is the target label (`Base`, `FinaSU`, `KSUN`, `xxksu`), so every matrix target uploads distinctly named artifacts. Empty keeps the original naming | <div align="center">`NotAlice`</div> |
+| KERNEL_LOCALVERSION | <div align="center">✅</div> | Written to `CONFIG_LOCALVERSION`, i.e. the suffix of `uname -r`. The value of the vendor defconfig is replaced, not appended to | <div align="center">`-NotAlice`</div> |
+| KERNEL_BUILD_USER | <div align="center">✅</div> | Value of `KBUILD_BUILD_USER` compiled into the kernel (`/proc/version`) | <div align="center">`NotAlice`</div> |
+| KERNEL_BUILD_HOST | <div align="center">✅</div> | Value of `KBUILD_BUILD_HOST` compiled into the kernel (`/proc/version`) | <div align="center">`NotAlice-Builder`</div> |
 
 <br>
 
@@ -84,6 +95,20 @@ A workflow to automatically build an Android kernel
 <!-- | KSU_EXPECTED_HASH | idk | idk | idk | -->
 > [!IMPORTANT]
 > [KernelSU](https://kernelsu.org/guide/what-is-kernelsu.html) [no longer supports non-GKI kernels](https://github.com/tiann/KernelSU/issues/1705) after version [v1.0.0](https://github.com/tiann/KernelSU/releases/tag/v1.0.0). The last supported version is [v0.9.5](https://github.com/tiann/KernelSU/releases/tag/v0.9.5), please make sure to use the correct tag.
+
+<br>
+
+| FinaSU section options | Optional | Description | Example value |
+|------------------------|----------|-------------|---------------|
+| KSU_ARTIFACT_LABEL | <div align="center">✅</div> | Root solution name used in the artifact file name | <div align="center">`FinaSU`</div> |
+| FINASU_BUILTIN | <div align="center">✅</div> | Build [FinaSU](https://github.com/LyraVoid/FinaSU) as a built-in driver: forces `CONFIG_KSU=y`, `CONFIG_KALLSYMS=y`, `CONFIG_KALLSYMS_ALL=y`, `CONFIG_KPROBES=y`, `CONFIG_EXT4_FS=y`, `CONFIG_FTRACE=y`, `CONFIG_SECURITY=y`, `CONFIG_SECURITY_SELINUX=y`, `CONFIG_AUDIT=y` and `CONFIG_AUDITSYSCALL=y` | <div align="center">`true`</div> |
+| FINASU_DROP_BAKASU | <div align="center">✅</div> | Remove the in-tree BakaSU driver (`drivers/bakasu`) that also claims `CONFIG_KSU`, which would otherwise cause a duplicate Kconfig symbol and a second root driver | <div align="center">`true`</div> |
+| FINASU_GATE_TREE_KSU_HOOKS | <div align="center">✅</div> | Re-gate only the tree's BakaSU manual-hook call sites (the files that call `ksu_handle_*`) behind `CONFIG_KSU_MANUAL_HOOK`, because FinaSU hooks the syscall layer through the `sys_enter` tracepoint instead | <div align="center">`true`</div> |
+| FINASU_4.19_COMPAT | <div align="center">✅</div> | Apply [patches/FINASU_4.19_COMPAT.patch](patches/FINASU_4.19_COMPAT.patch) and [patches/KERNEL_VFS_COMPAT_4.19.patch](patches/KERNEL_VFS_COMPAT_4.19.patch) so FinaSU v1.8.0 can be compiled against a 4.19 tree. **Not validated end to end - see the section below before enabling** | <div align="center">`false`</div> |
+> [!IMPORTANT]
+> FinaSU only trusts the manager APK whose size and signature match `KSU_EXPECTED_SIZE`/`KSU_EXPECTED_HASH`. Fill both in the config after building your own manager, otherwise the driver keeps its placeholder values and no manager is recognized.
+> [!NOTE]
+> `CONFIG_HEADERS_INSTALL` is deliberately not enabled - FinaSU only warns and builds with `-DKSU_NO_PREINIT` when the target UAPI headers are missing.
 
 <br>
 
@@ -116,6 +141,8 @@ A workflow to automatically build an Android kernel
 | USE_ANYKERNEL3 | <div align="center">✅</div> | Enable creating flashable AnyKernel3 zip and accounting for options written below | <div align="center">`true`</div> |
 | ANYKERNEL3_SOURCE | <div align="center">❌</div> | Link to AnyKernel3 source | `https://github.com/Jbub5/AnyKernel3.git` |
 | ANYKERNEL3_BRANCH | <div align="center">✅</div> | Branch name of AnyKernel3 repository | <div align="center">`proton`</div> |
+| ANYKERNEL3_KERNEL_STRING | <div align="center">✅</div> | Text shown as `kernel.string` when the zip is flashed. Empty keeps the string shipped by the AnyKernel3 branch | <div align="center">`NotAlice Kernel`</div> |
+| ANYKERNEL3_DEVICECHECK | <div align="center">✅</div> | Turn the installer's own device check on and narrow it to the build's device: sets `do.devicecheck=1`, drops every `device.name*` line and adds `device.name1=<select_device>`. Empty keeps the installer shipped by the AnyKernel3 branch (no check at all) | <div align="center">`true`</div> |
 
 <br>
 
@@ -128,8 +155,10 @@ A workflow to automatically build an Android kernel
 | ENABLE_CCACHE | <div align="center">✅</div> | Enable [ccache](https://ccache.dev) | <div align="center">`false`</div> |
 | REMOVE_UNUSED_PACKAGES| <div align="center">✅</div> | Remove unnecessary packages and free up more disk space for builder | <div align="center">`false`</div> |
 | NEED_DTBO | <div align="center">✅</div> | Upload DTBO | <div align="center">`false`</div> |
-| BUILD_BOOT_IMG | <div align="center">✅</div> | Repack boot.img by replacing the kernel in it with the compiled kernel | <div align="center">`false`</div> |
-| SOURCE_BOOT_IMAGE | <div align="center">✅</div> | Link to the original boot.img for repackage it | `https://raw.githubusercontent.com/xiaoleGun/KernelSU_action/main/boot/boot.img` |
+| BUILD_BOOT_IMG | <div align="center">✅</div> | Repack a boot image by replacing the kernel in it with the compiled kernel. The result is uploaded as `<KERNEL_IDENTITY>-boot` / `<KERNEL_IDENTITY>-boot.img` | <div align="center">`false`</div> |
+| SOURCE_BOOT_IMAGE | <div align="center">✅</div> | Stock boot image used as repack input: a repository-relative path (`boot-images/selene/boot.img`, see [its README](boot-images/selene/README.md)) or an `http(s)`/`ftp` URL to the exact image for the device and firmware you run | <div align="center">`boot-images/selene/boot.img`</div> |
+> [!WARNING]
+> The stock boot image must come from the exact device and firmware release. An image from another model, another MIUI build or a ROM port produces a boot image your phone cannot use. Do not point this at an example image from another project.
 
 <br>
 
@@ -145,6 +174,37 @@ A workflow to automatically build an Android kernel
 | Proton specific section options | Optional | Description | Example value |
 |----------------------------------|----------|-------------|---------------|
 | FIX_WIFI_SPEED | <div align="center">✅</div> | Rollback to old connectivity drivers that have better Wi-Fi speed, but cause spontaneous reboots on some devices | <div align="center">`false`</div> |
+
+## FinaSU v1.8.0 on this 4.19 kernel
+
+The kernel source used here is Linux 4.19. FinaSU v1.8.0 is written against newer
+kernels, so `FINASU_4.19_COMPAT` exists to carry the port. It is `false` by
+default because the port is **not validated**: no build was run, and at least one
+API gap is still open (see the table).
+
+Two patches make up the port:
+
+| Patch | What it changes |
+|-------|-----------------|
+| [patches/FINASU_4.19_COMPAT.patch](patches/FINASU_4.19_COMPAT.patch) | `task_work_add(current, cb, TWA_RESUME)` becomes `task_work_add(current, cb, true)` in `kernel/manager/dynamic_manager.c`, `kernel/manager/pkg_observer.c`, `kernel/policy/allowlist.c` and `kernel/supercall/supercall.c`. 4.19 spells the "run on return to userspace" case as `bool notify`, which is what `TWA_RESUME` means in 5.8+ |
+| [patches/KERNEL_VFS_COMPAT_4.19.patch](patches/KERNEL_VFS_COMPAT_4.19.patch) | Adds `path_umount()` (5.9) and `path_mount()` (5.6) to `fs/namespace.c` / `include/linux/mount.h`. Both wrap routines this tree already has: `path_umount()` reuses the checks of `ksys_umount()` plus `do_umount()`, and `path_mount()` covers only the `MS_PRIVATE \| MS_REC` form the driver uses (`do_change_type()`) and returns `-EINVAL` for anything else |
+
+Both patches were checked with `git apply --check` against the real FinaSU v1.8.0
+tree and against the real 4.19 files; nothing else was modified.
+
+Gaps that are **not** solved and will stop a 4.19 build:
+
+| Location | Why it does not compile on 4.19 |
+|----------|-------------------------------|
+| `kernel/manager/pkg_observer.c` | Uses the fsnotify v2 callback `handle_inode_event()`. 4.19's `struct fsnotify_ops` only provides `handle_event(group, inode, mask, data, data_type, file_name, cookie, iter_info)`, so the callback has to be rewritten, not renamed. Building with `CONFIG_KSU_DISABLE_MANAGER=y` avoids the file, at the cost of manager APK detection |
+| `kernel/infra/btf_parser.c` | Reads `.BTF` from the kernel image. This tree has the BTF headers but 4.19 has no `CONFIG_DEBUG_INFO_BTF`, so the section it looks for is never emitted |
+
+Also note that FinaSU's `kernel/Kbuild` refuses to build unless
+`CONFIG_KALLSYMS_ALL=y`, and its hooks are registered through the `sys_enter`
+tracepoint, which only exists when tracing is compiled in. Both are set by
+`FINASU_BUILTIN`. SELinux is asserted as well: neither vendor defconfig sets
+`CONFIG_SECURITY`/`CONFIG_SECURITY_SELINUX`, but FinaSU compiles its `selinux/`
+objects unconditionally.
 
 ## Credits
 
