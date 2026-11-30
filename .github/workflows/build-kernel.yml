@@ -324,12 +324,12 @@ jobs:
         # Kernel-side prerequisite for the FinaSU 4.19 port: this tree predates
         # path_umount() (5.9) and path_mount() (5.6), which the driver calls.
         # The backport is applied to the kernel before configuration/compilation.
-        if [ "${{ env.FINASU_4.19_COMPAT }}" = true ]; then
+        if [ "${{ env.FINASU_4_19_COMPAT }}" = true ]; then
             git apply $GITHUB_WORKSPACE/patches/KERNEL_VFS_COMPAT_4.19.patch
         fi
         # FinaSU v1.8.0 targets newer kernels; this patch only rewrites the
         # APIs that 4.19 does not provide, and is applied to the FinaSU clone.
-        if [ "${{ env.FINASU_4.19_COMPAT }}" = true ]; then
+        if [ "${{ env.FINASU_4_19_COMPAT }}" = true ]; then
             if [ -z "$KSU_DIR" ]; then
                 echo "KernelSU/FinaSU directory was not found; cannot apply the 4.19 compat patch"
                 exit 1
