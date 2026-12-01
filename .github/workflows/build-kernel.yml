@@ -352,6 +352,13 @@ jobs:
         # The backport is applied to the kernel before configuration/compilation.
         if [ "${{ env.FINASU_4_19_COMPAT }}" = true ]; then
             git apply $GITHUB_WORKSPACE/patches/KERNEL_VFS_COMPAT_4.19.patch
+            # The 4.19 security server has no policy_mutex. The FinaSU policy
+            # editor duplicates, edits and replaces the live policydb, while
+            # security_load_policy() reads the same policydb outside
+            # policy_rwlock during SID conversion and saves it for destruction
+            # outside the lock. This backport adds a policy-load mutex that
+            # both sides take for the whole operation.
+            git apply $GITHUB_WORKSPACE/patches/FINASU_SELINUX_419_KERNEL.patch
         fi
         # FinaSU v1.8.0 targets newer kernels; this patch only rewrites the
         # APIs that 4.19 does not provide, and is applied to the FinaSU clone.
@@ -361,6 +368,10 @@ jobs:
                 exit 1
             fi
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_COMPAT.patch
+            # SELinux policy, fake status page and fsnotify compatibility. It
+            # touches different files from FINASU_4.19_COMPAT.patch, so it is
+            # applied after it to keep the port order explicit.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_SELINUX_419.patch
         fi
 
     - name: Prepare in-tree root driver slot for FinaSU
@@ -456,6 +467,19 @@ jobs:
                 echo 'CONFIG_KPROBES=y' >> "$CONFIG_FILE"
                 echo 'CONFIG_HAVE_KPROBES=y' >> "$CONFIG_FILE"
                 echo 'CONFIG_KPROBE_EVENTS=y' >> "$CONFIG_FILE"
+            fi
+        else
+            # Base kernel does not use a root solution.
+            # Explicitly disable CONFIG_KSU because BakaSU defaults to y:
+            # drivers/bakasu/Kconfig declares "config KSU tristate ... default y",
+            # drivers/Kconfig sources it unconditionally and drivers/Makefile has
+            # "obj-$(CONFIG_KSU) += bakasu/", so an unset symbol would let
+            # olddefconfig enable BakaSU and its static-export checks would abort
+            # the build. FinaSU and the KSU variants keep their own paths above.
+            if grep -q '^CONFIG_KSU=' "$CONFIG_FILE"; then
+                sed -i 's/^CONFIG_KSU=.*/CONFIG_KSU=n/' "$CONFIG_FILE"
+            else
+                echo '# CONFIG_KSU is not set' >> "$CONFIG_FILE"
             fi
         fi
 

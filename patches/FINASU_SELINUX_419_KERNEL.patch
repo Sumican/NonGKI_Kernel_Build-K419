@@ -1,0 +1,78 @@
+diff --git a/security/selinux/include/security.h b/security/selinux/include/security.h
+index ffed35b..a247c33 100644
+--- a/security/selinux/include/security.h
++++ b/security/selinux/include/security.h
+@@ -228,6 +228,13 @@ static inline bool selinux_android_nlroute_getneigh(void)
+ int security_mls_enabled(struct selinux_state *state);
+ int security_load_policy(struct selinux_state *state,
+ 			 void *data, size_t len);
++/*
++ * Serialises policy replacement against out-of-tree policy editors that
++ * duplicate, edit and commit the live policydb. Process context only; the
++ * lock may sleep.
++ */
++void selinux_policy_load_lock(void);
++void selinux_policy_load_unlock(void);
+ int security_read_policy(struct selinux_state *state,
+ 			 void **data, size_t *len);
+ size_t security_policydb_len(struct selinux_state *state);
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index 0033835..e15e172 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -49,6 +49,7 @@
+ #include <linux/sched.h>
+ #include <linux/audit.h>
+ #include <linux/mutex.h>
++#include <linux/export.h>
+ #include <linux/flex_array.h>
+ #include <linux/vmalloc.h>
+ #include <net/netlabel.h>
+@@ -81,6 +82,30 @@ const char *selinux_policycap_names[__POLICYDB_CAPABILITY_MAX] = {
+ 
+ static struct selinux_ss selinux_ss;
+ 
++/*
++ * Serialises policy replacement with out-of-tree policy editors.
++ *
++ * This kernel's selinux_state has no policy_mutex. security_load_policy()
++ * reads the live policydb while converting SIDs and saves it for destruction
++ * outside policy_rwlock, so an editor that duplicates and replaces the live
++ * policy has to exclude the whole load, not only the in-place swap. A
++ * process-context mutex is the only option: the load allocates and takes
++ * other mutexes, so policy_rwlock cannot be held across it.
++ */
++static DEFINE_MUTEX(selinux_policy_load_mutex);
++
++void selinux_policy_load_lock(void)
++{
++	mutex_lock(&selinux_policy_load_mutex);
++}
++EXPORT_SYMBOL_GPL(selinux_policy_load_lock);
++
++void selinux_policy_load_unlock(void)
++{
++	mutex_unlock(&selinux_policy_load_mutex);
++}
++EXPORT_SYMBOL_GPL(selinux_policy_load_unlock);
++
+ void selinux_ss_init(struct selinux_ss **ss)
+ {
+ 	rwlock_init(&selinux_ss.policy_rwlock);
+@@ -2149,6 +2174,8 @@ int security_load_policy(struct selinux_state *state, void *data, size_t len)
+ 	int rc = 0;
+ 	struct policy_file file = { data, len }, *fp = &file;
+ 
++	selinux_policy_load_lock();
++
+ 	oldpolicydb = kcalloc(2, sizeof(*oldpolicydb), GFP_KERNEL);
+ 	if (!oldpolicydb) {
+ 		rc = -ENOMEM;
+@@ -2290,6 +2317,7 @@ err:
+ 
+ out:
+ 	kfree(oldpolicydb);
++	selinux_policy_load_unlock();
+ 	return rc;
+ }
+ 

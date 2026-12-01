@@ -1,0 +1,1388 @@
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+index de2df1b..448bb7c 100644
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -448,15 +448,15 @@ static struct page *fake_status = NULL;
+ static void initialize_fake_status(void)
+ #endif
+ {
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(ksu_status_lock());
+     if (fake_status)
+         goto out;
+-    if (!selinux_state.status_page) {
++    if (!ksu_status_page()) {
+         pr_warn("initialize_fake_status: status_page not exist\n");
+         goto out;
+     }
+ 
+-    struct selinux_kernel_status *status = page_address(selinux_state.status_page);
++    struct selinux_kernel_status *status = page_address(ksu_status_page());
+     if (!status->enforcing && !ksu_late_loaded) {
+         pr_warn("initialize_fake_status: skip not enforcing\n");
+         goto out;
+@@ -492,7 +492,7 @@ static void initialize_fake_status(void)
+             new_status->policyload, new_status->enforcing);
+ 
+ out:
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(ksu_status_lock());
+ }
+ 
+ typedef int (*sel_open_handle_status_fn)(struct inode *inode, struct file *filp);
+@@ -745,11 +745,11 @@ void __exit ksu_selinux_hide_exit()
+     }
+     mutex_unlock(&selinux_hide_mutex);
+     ksu_unregister_feature_handler(KSU_FEATURE_SELINUX_HIDE);
+-    mutex_lock(&selinux_state.status_lock);
++    mutex_lock(ksu_status_lock());
+     if (fake_status)
+         __free_page(fake_status);
+     fake_status = NULL;
+-    mutex_unlock(&selinux_state.status_lock);
++    mutex_unlock(ksu_status_lock());
+ }
+ 
+ void ksu_selinux_hide_drop_backup_if_unused()
+@@ -911,10 +911,10 @@ static int security_context_to_sid_with_policy(struct selinux_policy *policy, co
+         *orig_sid_p = SECSID_NULL;
+ 
+ retry:
+-    rcu_read_lock();
++    ksu_policy_read_lock();
+     policydb = &policy->policydb;
+     sidtab = policy->sidtab;
+-    orig_policy = rcu_dereference(selinux_state.policy);
++    orig_policy = ksu_current_policy();
+     orig_policydb = &orig_policy->policydb;
+     orig_sidtab = orig_policy->sidtab;
+ 
+@@ -940,14 +940,22 @@ retry:
+     context_destroy(&orig_context);
+     if (!orig_rc && orig_sid_p)
+         *orig_sid_p = orig_sid;
++    /*
++     * -ESTALE reports that the live policy was replaced between the parse and
++     * the SID allocation. On this kernel the whole sequence runs under
++     * policy_rwlock, which is also what the writer holds while replacing the
++     * policydb in place, so the policy cannot change underneath the lookup and
++     * this retry is unreachable. It is kept identical to preserve behaviour on
++     * kernels that do publish the policy under RCU.
++     */
+     if (orig_rc == -ESTALE) {
+-        rcu_read_unlock();
++        ksu_policy_read_unlock();
+         memcpy(scontext2, scontext, scontext_len);
+         scontext2[scontext_len] = '\0';
+         goto retry;
+     }
+ out_unlock:
+-    rcu_read_unlock();
++    ksu_policy_read_unlock();
+     if (orig_rc_p)
+         *orig_rc_p = orig_rc;
+     kfree(scontext2);
+@@ -1046,8 +1054,8 @@ static int security_context_to_sid_live(const char *scontext, u32 scontext_len,
+ 
+     *sid = SECSID_NULL;
+ retry:
+-    rcu_read_lock();
+-    policy = rcu_dereference(selinux_state.policy);
++    ksu_policy_read_lock();
++    policy = ksu_current_policy();
+     rc = backup_string_to_context_struct(&backup_sepolicy->policydb, &policy->policydb, backup_sepolicy->sidtab,
+                                          scontext2, &context, policy->latest_granting, SECSID_NULL);
+     if (rc)
+@@ -1055,16 +1063,16 @@ retry:
+ 
+     rc = sidtab_context_to_sid(backup_sepolicy->sidtab, &context, &backup_sid);
+     if (!rc)
+-        rc = sidtab_context_to_sid(policy->sidtab, &context, sid);
++        rc = sidtab_context_to_sid(ksu_live_sidtab(policy), &context, sid);
+     context_destroy(&context);
+     if (rc == -ESTALE) {
+-        rcu_read_unlock();
++        ksu_policy_read_unlock();
+         memcpy(scontext2, scontext, scontext_len);
+         scontext2[scontext_len] = '\0';
+         goto retry;
+     }
+ out_unlock:
+-    rcu_read_unlock();
++    ksu_policy_read_unlock();
+     kfree(scontext2);
+     return rc;
+ }
+@@ -1122,6 +1130,45 @@ static int context_struct_to_string(struct policydb *p, struct context *context,
+     return 0;
+ }
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++/*
++ * On this kernel a SID is resolved with sidtab_search(), which returns the
++ * context stored for the SID (and, with sidtab_search_force(), also for a SID
++ * whose context is kept as an uninterpreted string). There is no per-entry
++ * sid->string cache and no struct sidtab_entry, so the string is produced
++ * directly from the context; context_struct_to_string() already returns the
++ * stored uninterpreted string when the context has one (context->len), which is
++ * exactly what the cached path returned on newer kernels.
++ */
++static int security_sid_to_context_with_policy(struct selinux_policy *policy, u32 sid, char **scontext,
++                                               u32 *scontext_len)
++{
++    struct policydb *policydb;
++    struct sidtab *sidtab;
++    struct context *context;
++    int rc;
++
++    if (scontext)
++        *scontext = NULL;
++    *scontext_len = 0;
++
++    policydb = &policy->policydb;
++    sidtab = policy->sidtab;
++
++    /*
++     * force: the caller validates a context string that may not be
++     * fully interpreted, so an uninterpreted entry must still resolve.
++     */
++    context = sidtab_search_force(sidtab, sid);
++    if (!context) {
++        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
++        return -EINVAL;
++    }
++
++    rc = context_struct_to_string(policydb, context, scontext, scontext_len);
++    return rc;
++}
++#else
+ static int sidtab_entry_to_string(struct policydb *p, struct sidtab *sidtab, struct sidtab_entry *entry,
+                                   char **scontext, u32 *scontext_len)
+ {
+@@ -1167,6 +1214,7 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
+ out_unlock:
+     return rc;
+ }
++#endif /* KSU_SELINUX_SS_POLICY */
+ 
+ static void avd_init(struct selinux_policy *policy, struct av_decision *avd)
+ {
+@@ -1197,13 +1245,13 @@ static void __nocfi type_attribute_bounds_av(struct policydb *policydb, struct c
+     struct type_datum *target;
+     u32 masked = 0;
+ 
+-    source = policydb->type_val_to_struct[scontext->type - 1];
++    source = ksu_pdb_type_struct(policydb, scontext->type - 1);
+     BUG_ON(!source);
+ 
+     if (!source->bounds)
+         return;
+ 
+-    target = policydb->type_val_to_struct[tcontext->type - 1];
++    target = ksu_pdb_type_struct(policydb, tcontext->type - 1);
+     BUG_ON(!target);
+ 
+     memset(&lo_avd, 0, sizeof(lo_avd));
+@@ -1448,8 +1496,10 @@ static void context_struct_compute_av(struct policydb *policydb, struct context
+      */
+     avkey.target_class = tclass;
+     avkey.specified = AVTAB_AV | AVTAB_XPERMS;
+-    sattr = &policydb->type_attr_map_array[scontext->type - 1];
+-    tattr = &policydb->type_attr_map_array[tcontext->type - 1];
++    sattr = ksu_pdb_type_attr_map(policydb, scontext->type - 1);
++    tattr = ksu_pdb_type_attr_map(policydb, tcontext->type - 1);
++    if (!sattr || !tattr)
++        return;
+     ebitmap_for_each_positive_bit(sattr, snode, i)
+     {
+         ebitmap_for_each_positive_bit(tattr, tnode, j)
+diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
+index 3ffc512..37ffec7 100644
+--- a/kernel/manager/pkg_observer.c
++++ b/kernel/manager/pkg_observer.c
+@@ -5,6 +5,7 @@
+ #include <linux/fsnotify_backend.h>
+ #include <linux/sched.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
+ #include <linux/rculist.h>
+ #include <linux/task_work.h>
+ #include <linux/version.h>
+@@ -62,6 +63,7 @@ static void ksu_defer_track_throne(void)
+     track_throne(false);
+ }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
+ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct inode *inode, struct inode *dir,
+                                   const struct qstr *file_name, u32 cookie)
+ {
+@@ -79,6 +81,51 @@ static int ksu_handle_inode_event(struct fsnotify_mark *mark, u32 mask, struct i
+ static const struct fsnotify_ops ksu_ops = {
+     .handle_inode_event = ksu_handle_inode_event,
+ };
++#else
++/*
++ * 4.19 fsnotify predates the split into handle_event / handle_inode_event, and
++ * hands the event to the group instead of to the mark. The name of the affected
++ * entry therefore arrives as the NUL-terminated @file_name string (the same name
++ * the newer kernels pass as a struct qstr), and the inode is the one the event
++ * happened to, or its parent for an FS_EVENT_ON_CHILD mark such as this one.
++ *
++ * The mask still carries FS_ISDIR for events on a directory, so the filtering is
++ * unchanged: only a create/move of a non-directory named "packages.list" defers
++ * the throne scan. Nothing else about package tracking changes.
++ */
++static int ksu_handle_event(struct fsnotify_group *group, struct inode *inode, u32 mask, const void *data,
++                            int data_type, const unsigned char *file_name, u32 cookie,
++                            struct fsnotify_iter_info *iter_info)
++{
++    if (!file_name)
++        return 0;
++    if (mask & FS_ISDIR)
++        return 0;
++    if (!strcmp((const char *)file_name, "packages.list")) {
++        pr_info("packages.list detected: %d\n", mask);
++        ksu_defer_track_throne();
++    }
++    return 0;
++}
++
++/*
++ * This kernel frees a mark through the group's free_mark callback rather than
++ * freeing it itself (fsnotify_final_mark_destroy() in fs/notify/mark.c), and the
++ * mark here is the kzalloc()'d struct fsnotify_mark from add_mark_on_inode().
++ * Without this callback a NULL pointer would be called on the first destroyed
++ * mark; with it, the allocation is released exactly once, when the last
++ * reference is dropped.
++ */
++static void ksu_free_mark(struct fsnotify_mark *mark)
++{
++    kfree(mark);
++}
++
++static const struct fsnotify_ops ksu_ops = {
++    .handle_event = ksu_handle_event,
++    .free_mark = ksu_free_mark,
++};
++#endif /* LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0) */
+ 
+ static int add_mark_on_inode(struct inode *inode, u32 mask, struct fsnotify_mark **out)
+ {
+diff --git a/kernel/selinux/compat_419.h b/kernel/selinux/compat_419.h
+new file mode 100644
+index 0000000..4caeb8a
+--- /dev/null
++++ b/kernel/selinux/compat_419.h
+@@ -0,0 +1,218 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * FinaSU on Linux 4.19: SELinux layout compatibility layer.
++ *
++ * FinaSU v1.8.0 is written against the SELinux internals of recent Android
++ * kernels (5.10 and later). This 4.19 tree predates three separate layout
++ * changes, and each one is gated separately below, because they did not happen
++ * in the same release:
++ *
++ *   KSU_SELINUX_FLEX_POLICY   policydb per-value arrays are flex_arrays.
++ *                             Plain C arrays are present from v5.1 on; 4.19
++ *                             still uses flex_array.
++ *
++ *   KSU_SELINUX_SS_STATUS     status_page / status_lock are members of
++ *                             struct selinux_ss. They moved to struct
++ *                             selinux_state in v5.7.
++ *
++ *   KSU_SELINUX_SS_POLICY     the live security server state is
++ *                             struct selinux_ss, reached through
++ *                             selinux_state.ss. v5.10 introduced
++ *                             struct selinux_policy, published under RCU through
++ *                             selinux_state.policy and serialised by
++ *                             selinux_state.policy_mutex.
++ *
++ * On 4.19 all three gates are active. Every branch below is written so that a
++ * kernel which does not take the gate keeps compiling exactly the code FinaSU
++ * shipped.
++ *
++ * The central consequence, which every mutation path in rules.c relies on:
++ * struct selinux_ss is allocated once (selinux_ss_init), is never replaced, and
++ * is only released at shutdown. There is no second copy to publish and no
++ * pointer to swap. FinaSU therefore keeps its "struct selinux_policy" naming and
++ * this header makes it resolve to that single live object:
++ *
++ *   struct selinux_policy  ->  struct selinux_ss
++ *
++ * and, on such a kernel, an update replaces only the embedded policydb, in
++ * place, under policy_rwlock, exactly as security_load_policy() does. The
++ * sidtab, class map and locks belong to the security server and are never
++ * replaced or freed by FinaSU.
++ */
++#ifndef _KSU_SELINUX_COMPAT_419_H
++#define _KSU_SELINUX_COMPAT_419_H
++
++#include <linux/mutex.h>
++#include <linux/rcupdate.h>
++#include <linux/types.h>
++#include <linux/version.h>
++
++/* Brings in struct selinux_ss, struct sidtab and, through policydb.h ->
++ * context.h -> security.h, struct selinux_state plus the selinux_state
++ * extern. */
++#include "ss/services.h"
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 1, 0)
++#define KSU_SELINUX_FLEX_POLICY 1
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 7, 0)
++#define KSU_SELINUX_SS_STATUS 1
++#endif
++
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
++#define KSU_SELINUX_SS_POLICY 1
++#endif
++
++#ifdef KSU_SELINUX_SS_POLICY
++/*
++ * struct selinux_policy does not exist on this kernel. FinaSU uses the name for
++ * the live policy object; here that object is struct selinux_ss. The members
++ * FinaSU touches (sidtab, policydb, latest_granting) have the same names and
++ * meanings in both, so a type-name alias preserves every existing expression
++ * unchanged.
++ *
++ * A token alias is used rather than a typedef because the sources spell the type
++ * with the "struct" keyword ("struct selinux_policy *"), and C only accepts that
++ * form when a matching struct tag exists. The alias is token based, so
++ * identifiers that merely share the prefix (for example the unrelated
++ * selinux_policycap_names array) are not affected.
++ */
++#define selinux_policy selinux_ss
++
++/*
++ * The live policy object: the one selinux_state.ss points at. Callers that need
++ * a consistent view of its contents must hold policy_rwlock, for reading or
++ * writing as appropriate; this accessor deliberately takes no lock of its own.
++ */
++static inline struct selinux_policy *ksu_live_policy(void)
++{
++    return selinux_state.ss;
++}
++
++
++
++/*
++ * Taking a consistent view of the live policy.
++ *
++ * Later kernels publish the live policy through an RCU pointer, so a reader
++ * pins it with rcu_read_lock(). Here the object cannot be swapped: what changes
++ * is its embedded policydb, replaced in place by security_load_policy() and by
++ * FinaSU's own commit under policy_rwlock. The read side therefore takes that
++ * rwlock, which is what every reader inside the security server does on this
++ * kernel. Holding it across the whole lookup makes the policy snapshot stable
++ * for the duration.
++ */
++#define ksu_policy_read_lock() read_lock(&ksu_live_policy()->policy_rwlock)
++#define ksu_policy_read_unlock() read_unlock(&ksu_live_policy()->policy_rwlock)
++
++/* The policy a reader in this kernel should consult. */
++#define ksu_current_policy() ksu_live_policy()
++#else /* !KSU_SELINUX_SS_POLICY */
++/*
++ * The kernel publishes struct selinux_policy through selinux_state.policy and
++ * replaces it by RCU assignment, so a reader pins it with rcu_read_lock() and
++ * re-reads the pointer, exactly as FinaSU already did.
++ */
++#define ksu_policy_read_lock() rcu_read_lock()
++#define ksu_policy_read_unlock() rcu_read_unlock()
++#define ksu_current_policy() rcu_dereference(selinux_state.policy)
++#endif /* KSU_SELINUX_SS_POLICY */
++
++/*
++ * The SID table of a policy object. Both layouts keep it as a member pointer, so
++ * this is written once for every kernel version and used by the context lookup
++ * paths in selinux_hide.c.
++ */
++static inline struct sidtab *ksu_live_sidtab(struct selinux_policy *policy)
++{
++    return policy->sidtab;
++}
++
++/*
++ * Per-type array accessors.
++ *
++ * The policydb keeps three arrays indexed by (type value - 1), and their storage
++ * differs between kernel generations: flex_array here, plain C arrays on later
++ * kernels. These accessors are the only place that difference appears, so the
++ * type-mutation and access-vector code can index them the same way everywhere.
++ *
++ * ksu_pdb_type_struct()      read the struct type_datum * for a type value
++ * ksu_pdb_type_struct_slot() the slot holding that pointer, for assignment
++ * ksu_pdb_type_attr_map()    the type's attribute ebitmap
++ * ksu_pdb_type_name_slot()   the slot holding the type's name, for assignment
++ *
++ * @nr is always (type value - 1).
++ */
++#ifdef KSU_SELINUX_FLEX_POLICY
++static inline struct type_datum *ksu_pdb_type_struct(struct policydb *db, u32 nr)
++{
++    return flex_array_get_ptr(db->type_val_to_struct_array, nr);
++}
++
++static inline struct type_datum **ksu_pdb_type_struct_slot(struct policydb *db, u32 nr)
++{
++    return flex_array_get(db->type_val_to_struct_array, nr);
++}
++
++static inline struct ebitmap *ksu_pdb_type_attr_map(struct policydb *db, u32 nr)
++{
++    return flex_array_get(db->type_attr_map_array, nr);
++}
++
++static inline char **ksu_pdb_type_name_slot(struct policydb *db, u32 nr)
++{
++    return flex_array_get(db->sym_val_to_name[SYM_TYPES], nr);
++}
++#else
++static inline struct type_datum *ksu_pdb_type_struct(struct policydb *db, u32 nr)
++{
++    return db->type_val_to_struct[nr];
++}
++
++static inline struct type_datum **ksu_pdb_type_struct_slot(struct policydb *db, u32 nr)
++{
++    return &db->type_val_to_struct[nr];
++}
++
++static inline struct ebitmap *ksu_pdb_type_attr_map(struct policydb *db, u32 nr)
++{
++    return &db->type_attr_map_array[nr];
++}
++
++static inline char **ksu_pdb_type_name_slot(struct policydb *db, u32 nr)
++{
++    return &db->sym_val_to_name[SYM_TYPES][nr];
++}
++#endif /* KSU_SELINUX_FLEX_POLICY */
++
++/*
++ * The kernel's status page and the mutex that guards it.
++ *
++ * On 4.19 both belong to struct selinux_ss; from v5.7 on they are members of
++ * struct selinux_state. These accessors are the single place that difference
++ * appears, so the fake status page code reads the same in either layout.
++ */
++#ifdef KSU_SELINUX_SS_STATUS
++static inline struct mutex *ksu_status_lock(void)
++{
++    return &selinux_state.ss->status_lock;
++}
++
++static inline struct page *ksu_status_page(void)
++{
++    return selinux_state.ss->status_page;
++}
++#else
++static inline struct mutex *ksu_status_lock(void)
++{
++    return &selinux_state.status_lock;
++}
++
++static inline struct page *ksu_status_page(void)
++{
++    return selinux_state.status_page;
++}
++#endif /* KSU_SELINUX_SS_STATUS */
++
++#endif /* _KSU_SELINUX_COMPAT_419_H */
+\ No newline at end of file
+diff --git a/kernel/selinux/rules.c b/kernel/selinux/rules.c
+index 569ab15..f05cd0b 100644
+--- a/kernel/selinux/rules.c
++++ b/kernel/selinux/rules.c
+@@ -5,19 +5,40 @@
+ #include <linux/version.h>
+ #include <linux/lockdep.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/string.h>
+ 
+ #include "uapi/selinux.h"
+ #include "klog.h" // IWYU pragma: keep
+ #include "selinux.h"
+ #include "sepolicy.h"
++#ifdef KSU_SELINUX_SS_POLICY
++/*
++ * selinux_netlbl_cache_invalidate() is part of the security server's policy
++ * load sequence on this kernel; its declaration lives here, not in
++ * security.h. With CONFIG_NETLABEL off the header supplies an empty stub.
++ */
++#include "netlabel.h"
++#endif
+ #include "ss/services.h"
+ #include "linux/lsm_audit.h" // IWYU pragma: keep
+ #include "xfrm.h"
+ 
+ struct selinux_policy *backup_sepolicy;
+ 
+-#define SELINUX_POLICY_INSTEAD_SELINUX_SS
++/*
++ * Every FinaSU policy mutation holds a mutex that the security server also
++ * takes while replacing the policy:
++ *
++ *  - 5.10+ uses selinux_state.policy_mutex, the security server's own lock.
++ *  - 4.19 has no such lock, so the port adds the kernel-wide
++ *    selinux_policy_load_lock(). It excludes the whole security_load_policy()
++ *    path, including the SID conversion and the old-policy save that happen
++ *    outside policy_rwlock; a FinaSU-private mutex cannot do that.
++ *
++ * policy_rwlock still keeps the in-place swap atomic with respect to readers
++ * (see ksu_commit_policy()).
++ */
+ 
+ #define ALL NULL
+ 
+@@ -43,10 +64,83 @@ static void reset_avc_cache(u32 seqno)
+     avc_ss_reset(avc, seqno);
+     selnl_notify_policyload(seqno);
+     selinux_status_update_policyload(&selinux_state, seqno);
++#ifdef KSU_SELINUX_SS_POLICY
++    // 4.19 security_load_policy() also drops the NetLabel label cache after a
++    // policy change. FinaSU replaces the live policy just like that function
++    // does, so the same invalidation applies here; otherwise a cached secattr
++    // to SID mapping from the previous policy would outlive it. The call is a
++    // no-op when CONFIG_NETLABEL is off (security/selinux/include/netlabel.h
++    // provides the stub).
++    selinux_netlbl_cache_invalidate();
++#endif
+ #endif
+     selinux_xfrm_notify_policyload();
+ }
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++/*
++ * Install an edited policy duplicate as the live policy.
++ *
++ * On 5.10+ FinaSU publishes the duplicate with rcu_assign_pointer() and drops the
++ * old policy afterwards, because the security server reads
++ * selinux_state.policy under RCU. 4.19 has no such pointer: the live policydb is
++ * embedded in the permanent struct selinux_ss, and security_load_policy()
++ * replaces it in place under policy_rwlock. This helper performs the same
++ * sequence, in the same order, with the same ownership transfer:
++ *
++ *   1. Save the current live policydb by value into a scratch buffer. Only the
++ *      embedded struct is copied; the live sidtab, map and locks belong to the
++ *      security server and are neither replaced nor freed, so SIDs issued before
++ *      the update stay valid (type, role and user values are append-only, and
++ *      contexts introduced by the update get SIDs on demand from
++ *      sidtab_context_to_sid()).
++ *
++ *   2. Under write_lock_irq(policy_rwlock) - the same lock every reader of the
++ *      policydb and sidtab takes - overwrite the live policydb with the edited
++ *      duplicate and bump latest_granting. Bumping it here, under the lock, is
++ *      what security_load_policy() does, and it is the generation counter the
++ *      original-type registry and the AVC reset use.
++ *
++ *   3. Unlock, then release the saved copy. Its inner allocations are the ones
++ *      that were live until step 2, so they are now unreferenced and must be
++ *      freed exactly once; policydb_destroy() does that without touching the
++ *      (already replaced) live inner data.
++ *
++ *   4. Free the duplicate's shell only. Its embedded policydb was transferred
++ *      into the live object by the memcpy, so the shell must NOT go through
++ *      ksu_destroy_sepolicy() (that would destroy the now-live inner data).
++ *
++ * Returns the new generation. On return the caller must not use pol again.
++ */
++static u32 ksu_commit_policy(struct selinux_policy *pol)
++{
++    struct policydb old_policydb;
++    struct selinux_policy *live = ksu_live_policy();
++    u32 seqno;
++
++    /*
++     * The previous policydb is saved under the same write lock that installs
++     * the replacement. Reading it before taking the lock would race with
++     * security_load_policy(): that function can replace the policydb in place
++     * and free the old inner allocations, leaving the saved copy pointing at
++     * freed memory, so the unlock-side policydb_destroy() would free it again.
++     * Saving it here makes the pair of copies atomic and means the memory
++     * policydb_destroy() releases is exactly the memory that was live until
++     * this instant.
++     */
++    write_lock_irq(&live->policy_rwlock);
++    memcpy(&old_policydb, &live->policydb, sizeof(old_policydb));
++    memcpy(&live->policydb, &pol->policydb, sizeof(live->policydb));
++    seqno = ++live->latest_granting;
++    write_unlock_irq(&live->policy_rwlock);
++
++    policydb_destroy(&old_policydb);
++    kfree(pol);
++
++    return seqno;
++}
++#endif
++
+ void apply_kernelsu_rules()
+ {
+     struct selinux_policy *pol, *old_pol;
+@@ -56,9 +150,14 @@ void apply_kernelsu_rules()
+         pr_info("SELinux permissive or disabled, apply rules!\n");
+     }
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++    selinux_policy_load_lock();
++    old_pol = ksu_live_policy();
++#else
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#endif
+     backup_sepolicy = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(backup_sepolicy)) {
+         pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
+@@ -90,7 +189,14 @@ void apply_kernelsu_rules()
+     db = &pol->policydb;
+ 
+ #if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+-    pol->latest_granting = old_pol->latest_granting + 1;
++    /*
++     * Snapshot the live generation once: the policy cannot change while the
++     * policy-load mutex is held, so the registry and the commit below are
++     * updated from the same value.
++     */
++    u32 old_generation = old_pol->latest_granting;
++
++    pol->latest_granting = old_generation + 1;
+     if (!ksu_set_original_types(db, &old_pol->policydb, pol->latest_granting))
+         pr_warn("failed to save original type metadata, use backup lookups\n");
+ #endif
+@@ -175,6 +281,15 @@ void apply_kernelsu_rules()
+     ksu_allow(db, "zygote", "labeledfs", "filesystem", "unmount");
+ #endif
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++    // Replaces the embedded live policydb in place and consumes pol.
++#if defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
++    ksu_commit_policy(pol);
++    reset_avc_cache(0);
++#else
++    reset_avc_cache(ksu_commit_policy(pol));
++#endif
++#else
+     rcu_assign_pointer(selinux_state.policy, pol);
+     synchronize_rcu();
+     ksu_destroy_sepolicy(old_pol);
+@@ -184,11 +299,16 @@ void apply_kernelsu_rules()
+ #else
+     reset_avc_cache(pol->latest_granting);
+ #endif
++#endif
+ #ifdef CONFIG_KSU_SUSFS
+     susfs_set_batch_sid();
+ #endif
+ out_unlock:
++#ifdef KSU_SELINUX_SS_POLICY
++    selinux_policy_load_unlock();
++#else
+     mutex_unlock(&selinux_state.policy_mutex);
++#endif
+ }
+ 
+ #define KSU_SEPOLICY_MAX_BATCH_SIZE (8U * 1024U * 1024U)
+@@ -488,9 +608,15 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+         pr_info("SELinux permissive or disabled when handle policy!\n");
+     }
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++    selinux_policy_load_lock();
++
++    old_pol = ksu_live_policy();
++#else
+     mutex_lock(&selinux_state.policy_mutex);
+ 
+     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
++#endif
+     pol = ksu_dup_sepolicy(old_pol);
+     if (IS_ERR(pol)) {
+         ret = PTR_ERR(pol);
+@@ -542,11 +668,27 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+     }
+ 
+ #if !defined(CONFIG_KSU_SUSFS) || !defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
+-    pol->latest_granting = old_pol->latest_granting + 1;
+-    if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
++    /*
++     * Snapshot the live generation once while the policy-load mutex is held.
++     * The load cannot replace the policy until the commit below, so the value
++     * passed to the registry is the generation the duplicate was built from.
++     */
++    u32 old_generation = old_pol->latest_granting;
++
++    pol->latest_granting = old_generation + 1;
++    if (!ksu_advance_original_types(db, &old_pol->policydb, old_generation, pol->latest_granting))
+         pr_warn("failed to carry original type metadata, use backup lookups\n");
+ #endif
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++    // Replaces the embedded live policydb in place and consumes pol.
++#if defined(KSU_SUSFS_HAS_TYPE_REGISTRATION)
++    ksu_commit_policy(pol);
++    reset_avc_cache(0);
++#else
++    reset_avc_cache(ksu_commit_policy(pol));
++#endif
++#else
+     rcu_assign_pointer(selinux_state.policy, pol);
+     synchronize_rcu();
+     ksu_destroy_sepolicy(old_pol);
+@@ -556,6 +698,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ #else
+     reset_avc_cache(pol->latest_granting);
+ #endif
++#endif
+ #ifdef CONFIG_KSU_SUSFS
+     susfs_set_batch_sid();
+ #endif
+@@ -565,7 +708,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
+ out_drop_new_policy:
+     ksu_destroy_sepolicy(pol);
+ out_unlock:
++#ifdef KSU_SELINUX_SS_POLICY
++    selinux_policy_load_unlock();
++#else
+     mutex_unlock(&selinux_state.policy_mutex);
++#endif
+ out_free:
+     kvfree(payload);
+ 
+diff --git a/kernel/selinux/sepolicy.c b/kernel/selinux/sepolicy.c
+index 569a003..d45f321 100644
+--- a/kernel/selinux/sepolicy.c
++++ b/kernel/selinux/sepolicy.c
+@@ -7,6 +7,7 @@
+ #include <linux/gfp.h>
+ #include <linux/printk.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
+ #include <linux/version.h>
+ #include <linux/vmalloc.h>
+ 
+@@ -62,6 +63,40 @@ static const struct policydb *ksu_original_types_policy;
+ static u32 ksu_original_types_limit;
+ static u32 ksu_original_types_generation;
+ 
++/*
++ * Identity used for the original-type registry.
++ *
++ * On 5.7+ the live policy object is published under RCU and remains at a fixed
++ * address for as long as it is live, and the edited duplicate is a different
++ * object that becomes live when it is assigned to selinux_state.policy. The
++ * registry therefore records the address it was built for and compares it
++ * against the policy a caller passes in.
++ *
++ * On 4.19 there is exactly one live policydb: the one embedded in the permanent
++ * struct selinux_ss, reached at &selinux_state.ss->policydb. An update copies
++ * the duplicate's policydb *into* that storage (see ksu_commit_policy() in
++ * rules.c), so after the commit the duplicate's own address no longer refers to
++ * anything live. Recording or comparing a duplicate's address would leave the
++ * registry pointing at freed memory on the very first update. Both the duplicate
++ * and the live policy are therefore normalised to the single stable address,
++ * and epochs are told apart by the generation counter alone.
++ */
++static const struct policydb *ksu_original_types_key(const struct policydb *db)
++{
++#ifdef KSU_SELINUX_SS_POLICY
++    /*
++     * Any policydb on this kernel is either the live one or a duplicate whose
++     * contents are destined for it; both identify the same registry entry. The
++     * caller's pointer is not used, which is deliberate: it may be a duplicate
++     * that is freed once committed.
++     */
++    (void)db;
++    return &selinux_state.ss->policydb;
++#else
++    return db;
++#endif
++}
++
+ //////////////////////////////////////////////////////
+ // Implementation
+ //////////////////////////////////////////////////////
+@@ -92,6 +127,103 @@ static u32 ksu_original_types_generation;
+ 
+ #define avtab_for_each(avtab, cur) ksu_hash_for_each(avtab.htable, avtab.nslot, cur)
+ 
++#ifdef KSU_SELINUX_FLEX_POLICY
++/*
++ * flex_array access layer.
++ *
++ * On this kernel the policydb stores its per-value arrays in struct flex_array:
++ * sym_val_to_name[SYM_NUM], type_val_to_struct_array and type_attr_map_array,
++ * and avtab.htable is a flex_array of hash chains. A flex_array is a fixed-size
++ * container allocated with an explicit element size and element count; the
++ * kernel provides flex_array_get() to reach an element and flex_array_get_ptr()
++ * for arrays that store pointers. There is no realloc: the total element count
++ * is fixed at allocation time and the array cannot grow in place.
++ *
++ * FinaSU's mutation helpers were written against the plain C arrays that later
++ * kernels use, where ksu_kvrealloc() can resize them. These helpers give the
++ * mutation code the same "grow the array" operation on top of flex_array
++ * semantics: allocate a new, larger flex_array, copy every existing element
++ * across, and swap the pointer.
++ *
++ * They only ever operate on the duplicate produced by ksu_dup_sepolicy(), which
++ * is private to the calling mutation and not yet visible to any reader, so no
++ * locking is needed here beyond what already guards the duplicate.
++ */
++
++/* Number of elements present in a flex_array, or 0 when it is unset. */
++static inline unsigned int ksu_flex_count(const struct flex_array *fa)
++{
++    return fa ? (unsigned int)fa->total_nr_elements : 0;
++}
++
++/*
++ * Grow @*slot to hold @want elements of @element_size bytes, initialising the
++ * new tail. On success the old array is freed and @*slot points at the new one.
++ * On failure @*slot and its contents are untouched.
++ *
++ * @init_element, when not NULL, is called once for every newly added index.
++ */
++static bool ksu_flex_grow_ptr(struct flex_array **slot, int element_size, unsigned int want, gfp_t gfp)
++{
++    struct flex_array *old = *slot;
++    struct flex_array *new_fa;
++    unsigned int old_count = ksu_flex_count(old);
++    unsigned int i;
++    int rc;
++
++    if (want <= old_count)
++        return true;
++
++    new_fa = flex_array_alloc(element_size, want, gfp | __GFP_ZERO);
++    if (!new_fa) {
++        pr_err("sepolicy: flex_array_alloc(%u) failed\n", want);
++        return false;
++    }
++
++    rc = flex_array_prealloc(new_fa, 0, want, gfp | __GFP_ZERO);
++    if (rc) {
++        pr_err("sepolicy: flex_array_prealloc(%u) failed: %d\n", want, rc);
++        flex_array_free(new_fa);
++        return false;
++    }
++
++    for (i = 0; i < old_count; i++) {
++        void *src = flex_array_get(old, i);
++        void *dst = flex_array_get(new_fa, i);
++
++        if (!src || !dst)
++            continue;
++        memcpy(dst, src, element_size);
++    }
++
++    /* The elements were copied by value; only the container is released. */
++    if (old)
++        flex_array_free(old);
++    *slot = new_fa;
++    return true;
++}
++
++/*
++ * Grow every per-type array of @db so that it can hold @want type entries.
++ * Used before a type is inserted, so a failed growth leaves the policydb exactly
++ * as it was. Returns false on allocation failure.
++ *
++ * The per-type accessors themselves (ksu_pdb_type_*) live in compat_419.h,
++ * because the access-vector code in selinux_hide.c indexes the same arrays.
++ */
++static bool ksu_policydb_reserve_types(struct policydb *db, u32 want)
++{
++    if (!ksu_flex_grow_ptr(&db->type_attr_map_array, sizeof(struct ebitmap), want, GFP_KERNEL))
++        return false;
++    if (!ksu_flex_grow_ptr(&db->type_val_to_struct_array, sizeof(struct type_datum *), want, GFP_KERNEL))
++        return false;
++    if (!ksu_flex_grow_ptr(&db->sym_val_to_name[SYM_TYPES], sizeof(char *), want, GFP_KERNEL))
++        return false;
++    return true;
++}
++#endif /* KSU_SELINUX_FLEX_POLICY */
++
++
+ static struct avtab_node *get_avtab_node(struct policydb *db, struct avtab_key *key,
+                                          struct avtab_extended_perms *xperms)
+ {
+@@ -165,21 +297,53 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+     struct avtab removed = {};
+     struct avtab_node *n;
+     struct avtab_node *prev;
++#ifdef KSU_SELINUX_FLEX_POLICY
++    struct avtab_node *next;
++#endif
+ 
+     ret = avtab_alloc(&removed, 1);
+     if (ret < 0)
+         return false;
+ 
++#ifdef KSU_SELINUX_FLEX_POLICY
++    /*
++     * te_avtab.htable is a flex_array of hash chains here (element type
++     * struct avtab_node *), so a bucket is addressed through flex_array_get()
++     * rather than by array subscript, and the bucket head is replaced with
++     * flex_array_put(). avtab_alloc() only allocates the container, so
++     * preallocate the single slot of the throwaway table holding the node we
++     * are about to destroy; a failure there must not unlink anything.
++     */
++    if (flex_array_prealloc(removed.htable, 0, 1, GFP_KERNEL)) {
++        avtab_destroy(&removed);
++        return false;
++    }
++#endif
++
+     for (i = 0; i < db->te_avtab.nslot; i++) {
++#ifdef KSU_SELINUX_FLEX_POLICY
++        struct avtab_node **bucket = flex_array_get(db->te_avtab.htable, i);
++
++        if (!bucket)
++            continue;
++        prev = NULL;
++        for (n = *bucket; n; prev = n, n = n->next) {
++#else
+         prev = NULL;
+         for (n = db->te_avtab.htable[i]; n; prev = n, n = n->next) {
++#endif
+             if (n != node)
+                 continue;
+ 
+             if (prev)
+                 prev->next = n->next;
++#ifdef KSU_SELINUX_FLEX_POLICY
++            else
++                *bucket = n->next;
++#else
+             else
+                 db->te_avtab.htable[i] = n->next;
++#endif
+ 
+             if (db->te_avtab.nel > 0)
+                 db->te_avtab.nel--;
+@@ -191,8 +355,27 @@ static bool remove_avtab_node(struct policydb *db, struct avtab_node *node)
+             else
+                 // data is u32
+                 shrink_size += sizeof(n->datum.u.data);
++#ifdef KSU_SELINUX_FLEX_POLICY
++            next = n->next;
++#endif
+             n->next = NULL;
++#ifdef KSU_SELINUX_FLEX_POLICY
++            if (flex_array_put_ptr(removed.htable, 0, n, GFP_KERNEL)) {
++                /* The node is already unlinked; restoring the chain exactly is
++                 * cheaper than leaking it, even though the slot was preallocated
++                 * and this cannot happen in practice. */
++                if (prev)
++                    prev->next = n;
++                else
++                    *bucket = n;
++                n->next = next;
++                db->te_avtab.nel++;
++                avtab_destroy(&removed);
++                return false;
++            }
++#else
+             removed.htable[0] = n;
++#endif
+             removed.nel = 1;
+             avtab_destroy(&removed);
+             if (db->len >= shrink_size)
+@@ -556,7 +739,6 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+ {
+     struct type_datum *src, *tgt, *def;
+     struct class_datum *cls;
+-    struct filename_trans_key *new_key = NULL;
+     int rc;
+ 
+     src = symtab_search(&db->p_types, s);
+@@ -580,6 +762,9 @@ static bool add_filename_trans(struct policydb *db, const char *s, const char *t
+         return false;
+     }
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0)
++    struct filename_trans_key *new_key = NULL;
++
+     struct filename_trans_key key;
+     key.ttype = tgt->value;
+     key.tclass = cls->value;
+@@ -637,6 +822,89 @@ free_trans:
+     kfree(trans);
+ out:
+     return false;
++#else
++    /*
++     * 4.19 format, unchanged up to v5.8: the transition table is keyed on the
++     * full (source type, parent type, class, name) tuple with exactly one otype
++     * per entry - the same tuple filename_compute_type() looks up - so the
++     * source type is part of the key rather than a bit in a shared per-name
++     * source set, and there is no datum chain. filename_trans is a pointer to a
++     * hashtab here, and hashtab_insert() takes a bare (key, datum) pair.
++     *
++     * A pre-existing entry for the same tuple is updated in place, which is the
++     * same observable behaviour as the duplicate branch above.
++     */
++    struct filename_trans probe = {
++        .stype = src->value,
++        .ttype = tgt->value,
++        .tclass = cls->value,
++        .name = o,
++    };
++    struct filename_trans *new_key;
++    struct filename_trans_datum *new_datum;
++    struct filename_trans_datum *existing;
++
++    existing = hashtab_search(db->filename_trans, &probe);
++    if (existing) {
++        existing->otype = def->value;
++        return true;
++    }
++
++    new_key = kzalloc(sizeof(*new_key), GFP_KERNEL);
++    if (!new_key) {
++        pr_err("add_filename_trans: alloc filename_trans failed\n");
++        return false;
++    }
++    new_datum = kzalloc(sizeof(*new_datum), GFP_KERNEL);
++    if (!new_datum) {
++        pr_err("add_filename_trans: alloc filename_trans_datum failed\n");
++        kfree(new_key);
++        return false;
++    }
++
++    new_key->stype = src->value;
++    new_key->ttype = tgt->value;
++    new_key->tclass = cls->value;
++    new_key->name = kstrdup(o, GFP_KERNEL);
++    if (!new_key->name) {
++        pr_err("add_filename_trans: kstrdup name failed\n");
++        kfree(new_datum);
++        kfree(new_key);
++        return false;
++    }
++    new_datum->otype = def->value;
++
++    /*
++     * filename_compute_type() skips the whole table for a parent type whose bit
++     * is clear, so the bit must be set or the rule would silently never apply.
++     */
++    if (ebitmap_set_bit(&db->filename_trans_ttypes, new_key->ttype, 1)) {
++        pr_err("add_filename_trans: set ttype bit failed\n");
++        kfree(new_key->name);
++        kfree(new_datum);
++        kfree(new_key);
++        return false;
++    }
++
++    rc = hashtab_insert(db->filename_trans, new_key, new_datum);
++    if (rc) {
++        pr_err("add_filename_trans: hashtab_insert failed: %d\n", rc);
++        kfree(new_key->name);
++        kfree(new_datum);
++        kfree(new_key);
++        return false;
++    }
++
++    /*
++     * Keep db->len in step. policydb_write() serialises one entry as the u32
++     * name length, the name bytes, then four u32 values; ksu_dup_sepolicy()
++     * sizes its buffer from db->len, so an underestimate would make the next
++     * duplication fail with -EINVAL.
++     */
++    db->len += sizeof(u32) + strlen(o) + 4 * sizeof(u32);
++
++    return true;
++#endif
+ }
+ 
+ static bool add_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *context)
+@@ -677,7 +945,14 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+         return true;
+     }
+ 
+-    u32 value = ++db->p_types.nprim;
++    /*
++     * Do not publish the type through p_types.nprim or the symtab until the
++     * backing arrays have room for it. On 4.19 those arrays are flex_arrays
++     * that cannot grow in place; publishing first would let an allocation
++     * failure leave nprim pointing past the end of the arrays, which
++     * policydb_write() turns into a BUG_ON().
++     */
++    u32 value = db->p_types.nprim + 1;
+     type = (struct type_datum *)kzalloc(sizeof(struct type_datum), GFP_KERNEL);
+     if (!type) {
+         pr_err("add_type: alloc type_datum failed.\n");
+@@ -691,14 +966,57 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+     char *key = kstrdup(type_name, GFP_KERNEL);
+     if (!key) {
+         pr_err("add_type: alloc key failed.\n");
++        kfree(type);
++        return false;
++    }
++
++#ifdef KSU_SELINUX_FLEX_POLICY
++    struct ebitmap *attr_map;
++    struct type_datum **type_slot;
++    char **name_slot;
++
++    /*
++     * 4.19: sym_val_to_name[SYM_TYPES], type_val_to_struct_array and
++     * type_attr_map_array are flex_arrays addressed through flex_array_get(),
++     * not plain C arrays, and they cannot be resized in place. Grow all three
++     * to the new type count before publishing anything, then resolve the new
++     * slots. A failure here leaves the policydb consistent: nprim and the
++     * symtab are unchanged and any array that did grow is simply oversized.
++     */
++    if (!ksu_policydb_reserve_types(db, value)) {
++        pr_err("add_type: reserve type arrays failed\n");
++        kfree(key);
++        kfree(type);
++        return false;
++    }
++
++    attr_map = ksu_pdb_type_attr_map(db, value - 1);
++    type_slot = ksu_pdb_type_struct_slot(db, value - 1);
++    name_slot = ksu_pdb_type_name_slot(db, value - 1);
++    if (!attr_map || !type_slot || !name_slot) {
++        pr_err("add_type: missing fresh type array slot\n");
++        kfree(key);
++        kfree(type);
+         return false;
+     }
++#endif
+ 
+     if (symtab_insert(&db->p_types, key, type)) {
+         pr_err("add_type: insert symtab failed.\n");
++        kfree(key);
++        kfree(type);
+         return false;
+     }
++    db->p_types.nprim = value;
++
++#ifdef KSU_SELINUX_FLEX_POLICY
++    /* A new type is a member of itself. */
++    ebitmap_init(attr_map);
++    ebitmap_set_bit(attr_map, value - 1, 1);
+ 
++    *type_slot = type;
++    *name_slot = key;
++#else
+     struct ebitmap *new_type_attr_map_array =
+         ksu_kvrealloc(db->type_attr_map_array, value * sizeof(struct ebitmap), (value - 1) * sizeof(struct ebitmap));
+ 
+@@ -731,6 +1049,7 @@ static bool add_type(struct policydb *db, const char *type_name, bool attr)
+ 
+     db->sym_val_to_name[SYM_TYPES] = new_val_to_name_types;
+     db->sym_val_to_name[SYM_TYPES][value - 1] = key;
++#endif
+ 
+     int i;
+     for (i = 0; i < db->p_roles.nprim; ++i) {
+@@ -770,7 +1089,17 @@ static bool set_type_state(struct policydb *db, const char *type_name, bool perm
+ 
+ static void add_typeattribute_raw(struct policydb *db, struct type_datum *type, struct type_datum *attr)
+ {
++#ifdef KSU_SELINUX_FLEX_POLICY
++    /* 4.19: type_attr_map_array is a flex_array of struct ebitmap. */
++    struct ebitmap *sattr = ksu_pdb_type_attr_map(db, type->value - 1);
++
++    if (!sattr) {
++        pr_err("add_typeattribute_raw: no attribute map for type value %u\n", type->value);
++        return;
++    }
++#else
+     struct ebitmap *sattr = &db->type_attr_map_array[type->value - 1];
++#endif
+     ebitmap_set_bit(sattr, attr->value - 1, 1);
+ 
+     struct hashtab_node *node;
+@@ -857,7 +1186,7 @@ bool ksu_set_original_types(struct policydb *db, struct policydb *orig_db, u32 p
+ 
+     WRITE_ONCE(ksu_original_types_limit, orig_db->p_types.nprim);
+     WRITE_ONCE(ksu_original_types_generation, policy_generation);
+-    WRITE_ONCE(ksu_original_types_policy, db);
++    WRITE_ONCE(ksu_original_types_policy, ksu_original_types_key(db));
+     return true;
+ }
+ 
+@@ -869,7 +1198,8 @@ bool ksu_advance_original_types(struct policydb *db, struct policydb *old_db, u3
+ 
+     if (!db || !old_db || !old_policy_generation || !policy_generation || !original_types_limit ||
+         !original_types_generation || old_policy_generation != original_types_generation ||
+-        READ_ONCE(ksu_original_types_policy) != old_db || db->p_types.nprim < original_types_limit) {
++        READ_ONCE(ksu_original_types_policy) != ksu_original_types_key(old_db) ||
++        db->p_types.nprim < original_types_limit) {
+         WRITE_ONCE(ksu_original_types_generation, 0);
+         WRITE_ONCE(ksu_original_types_policy, NULL);
+         WRITE_ONCE(ksu_original_types_limit, 0);
+@@ -877,7 +1207,7 @@ bool ksu_advance_original_types(struct policydb *db, struct policydb *old_db, u3
+     }
+ 
+     WRITE_ONCE(ksu_original_types_generation, policy_generation);
+-    WRITE_ONCE(ksu_original_types_policy, db);
++    WRITE_ONCE(ksu_original_types_policy, ksu_original_types_key(db));
+     return true;
+ }
+ 
+@@ -887,8 +1217,8 @@ int ksu_type_is_original(struct policydb *db, u32 policy_generation, u32 type_va
+     u32 original_types_limit = READ_ONCE(ksu_original_types_limit);
+     u32 original_types_generation = READ_ONCE(ksu_original_types_generation);
+ 
+-    if (!db || !policy_generation || original_types_policy != db || original_types_generation != policy_generation ||
+-        !original_types_limit || type_value > db->p_types.nprim)
++    if (!db || !policy_generation || original_types_policy != ksu_original_types_key(db) ||
++        original_types_generation != policy_generation || !original_types_limit || type_value > db->p_types.nprim)
+         return -1;
+ 
+     return type_value && type_value <= original_types_limit ? 1 : 0;
+@@ -972,11 +1302,29 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+     struct selinux_policy *new_pol;
+     void *data;
+     struct policy_file fp;
++    bool netlink_route, netlink_getneigh;
++#ifdef KSU_SELINUX_SS_POLICY
++    u32 generation;
++    unsigned int tries = 0;
++#endif
+ 
+     // Some device policy db seems not marking type itself in type_attr_map_array
+     // policydb_read() adds each type to its own attribute map, so old_pol->policydb.len may be smaller
+     // preserve one ebitmap entry for this condition to avoid trigger -EINVAL
++#ifdef KSU_SELINUX_SS_POLICY
++    /*
++     * old_pol is the live security server here, and security_load_policy()
++     * replaces its policydb in place. Take the size snapshot under
++     * policy_rwlock, then release it: vmalloc() may sleep and the lock must not
++     * be held across it. The serialisation below rechecks the size under the
++     * lock and retries with a larger buffer if the policy grew in between.
++     */
++    read_lock(&old_pol->policy_rwlock);
++    len = old_pol->policydb.len + (size_t)old_pol->policydb.p_types.nprim * (sizeof(u32) + sizeof(u64));
++    read_unlock(&old_pol->policy_rwlock);
++#else
+     len = old_pol->policydb.len + (size_t)old_pol->policydb.p_types.nprim * (sizeof(u32) + sizeof(u64));
++#endif
+ 
+     data = vmalloc(len);
+     if (!data) {
+@@ -988,11 +1336,53 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+     fp.data = data;
+     fp.len = len;
+ 
++#ifdef KSU_SELINUX_SS_POLICY
++retry:
++    read_lock(&old_pol->policy_rwlock);
++    {
++        size_t needed =
++            old_pol->policydb.len + (size_t)old_pol->policydb.p_types.nprim * (sizeof(u32) + sizeof(u64));
++
++        if (needed > len) {
++            read_unlock(&old_pol->policy_rwlock);
++            if (++tries > 8) {
++                pr_err("sepolicy: live policy keeps changing during dup\n");
++                ret = -EAGAIN;
++                goto out_free_data;
++            }
++            kvfree(data);
++            len = needed;
++            data = vmalloc(len);
++            if (!data) {
++                pr_err("alloc policy buffer len %zu\n", len);
++                ret = -ENOMEM;
++                goto out_free_data;
++            }
++            fp.data = data;
++            fp.len = len;
++            goto retry;
++        }
++    }
++#endif
++
+     ret = policydb_write(&old_pol->policydb, &fp);
+     if (ret) {
++#ifdef KSU_SELINUX_SS_POLICY
++        read_unlock(&old_pol->policy_rwlock);
++#endif
+         pr_err("sepolicy: policydb_write: %d\n", ret);
+         goto out_free_data;
+     }
++    /*
++     * These configuration bits and the buffer above describe the same live
++     * policy only if read under the same lock as the serialisation.
++     */
++    netlink_route = old_pol->policydb.android_netlink_route;
++    netlink_getneigh = old_pol->policydb.android_netlink_getneigh;
++#ifdef KSU_SELINUX_SS_POLICY
++    generation = old_pol->latest_granting;
++    read_unlock(&old_pol->policy_rwlock);
++#endif
+     len -= fp.len;
+     // https://android.googlesource.com/kernel/common/+/35a7845718734ae638b85b420534cb859498dab6%5E%21
+ #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 18, 0)
+@@ -1003,17 +1393,33 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+     if (len >= kConfigOff + sizeof(u32)) {
+         u32 *config_ptr = (u32 *)((unsigned long)data + kConfigOff);
+         pr_info("old config: %u\n", *config_ptr);
+-        if (old_pol->policydb.android_netlink_route) {
++        if (netlink_route) {
+             pr_info("adding POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE\n");
+             *config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_ROUTE;
+         }
+-        if (old_pol->policydb.android_netlink_getneigh) {
++        if (netlink_getneigh) {
+             pr_info("adding POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH\n");
+             *config_ptr |= POLICYDB_CONFIG_ANDROID_NETLINK_GETNEIGH;
+         }
+         pr_info("new config: %u\n", *config_ptr);
+     }
+ #endif
++#ifdef KSU_SELINUX_SS_POLICY
++    // 4.19: old_pol is the live struct selinux_ss (see compat_419.h), which owns
++    // the security server's policy_rwlock, its status_lock mutex, the status page
++    // pointer and the class map. A copy of that storage would duplicate a locked
++    // lock object and alias live state, so the duplicate gets a clean shell of its
++    // own and only its embedded policydb is filled in from policy text below.
++    new_pol = kzalloc(sizeof(*new_pol), GFP_KERNEL);
++    if (!new_pol) {
++        ret = -ENOMEM;
++        pr_err("sepolicy: dup old pol\n");
++        goto out_free_data;
++    }
++    // The generation counter is a scalar snapshot of the policy just serialised,
++    // taken under the same lock. It is not lock state.
++    new_pol->latest_granting = generation;
++#else
+     new_pol = kmemdup(old_pol, sizeof(*old_pol), GFP_KERNEL);
+     if (!new_pol) {
+         ret = -ENOMEM;
+@@ -1021,6 +1427,7 @@ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol)
+         goto out_free_data;
+     }
+     memset(&new_pol->policydb, 0, sizeof(new_pol->policydb));
++#endif
+ 
+     // rewind fp
+     fp.data = data;
+diff --git a/kernel/selinux/sepolicy.h b/kernel/selinux/sepolicy.h
+index b9ef8ee..486d350 100644
+--- a/kernel/selinux/sepolicy.h
++++ b/kernel/selinux/sepolicy.h
+@@ -5,6 +5,14 @@
+ 
+ #include "ss/policydb.h"
+ 
++/*
++ * Declares struct selinux_policy in terms of the layout this kernel actually
++ * uses (struct selinux_ss before 5.7) and provides the live-policy accessors.
++ * Included here so every translation unit that names the type - including this
++ * header's own prototypes - sees the same definition.
++ */
++#include "compat_419.h"
++
+ struct selinux_policy *ksu_dup_sepolicy(struct selinux_policy *old_pol);
+ 
+ void ksu_destroy_sepolicy(struct selinux_policy *orig);
