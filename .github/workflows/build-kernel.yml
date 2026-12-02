@@ -368,6 +368,10 @@ jobs:
                 exit 1
             fi
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_COMPAT.patch
+            # Symbol namespaces arrived in Linux 5.4. FinaSU calls
+            # MODULE_IMPORT_NS() unconditionally, so this tree needs the
+            # guarded no-op fallback before the SELinux patch is applied.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_MODULE_NS.patch
             # SELinux policy, fake status page and fsnotify compatibility. It
             # touches different files from FINASU_4.19_COMPAT.patch, so it is
             # applied after it to keep the port order explicit.

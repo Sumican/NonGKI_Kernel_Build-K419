@@ -104,7 +104,7 @@ A workflow to automatically build an Android kernel
 | FINASU_BUILTIN | <div align="center">✅</div> | Build [FinaSU](https://github.com/LyraVoid/FinaSU) as a built-in driver: forces `CONFIG_KSU=y`, `CONFIG_KALLSYMS=y`, `CONFIG_KALLSYMS_ALL=y`, `CONFIG_KPROBES=y`, `CONFIG_EXT4_FS=y`, `CONFIG_FTRACE=y`, `CONFIG_SECURITY=y`, `CONFIG_SECURITY_SELINUX=y`, `CONFIG_AUDIT=y` and `CONFIG_AUDITSYSCALL=y` | <div align="center">`true`</div> |
 | FINASU_DROP_BAKASU | <div align="center">✅</div> | Remove the in-tree BakaSU driver (`drivers/bakasu`) that also claims `CONFIG_KSU`, which would otherwise cause a duplicate Kconfig symbol and a second root driver | <div align="center">`true`</div> |
 | FINASU_GATE_TREE_KSU_HOOKS | <div align="center">✅</div> | Re-gate only the tree's BakaSU manual-hook call sites (the files that call `ksu_handle_*`) behind `CONFIG_KSU_MANUAL_HOOK`, because FinaSU hooks the syscall layer through the `sys_enter` tracepoint instead | <div align="center">`true`</div> |
-| FINASU_4_19_COMPAT | <div align="center">✅</div> | Apply [patches/FINASU_4.19_COMPAT.patch](patches/FINASU_4.19_COMPAT.patch) and [patches/KERNEL_VFS_COMPAT_4.19.patch](patches/KERNEL_VFS_COMPAT_4.19.patch) so FinaSU v1.8.0 can be compiled against a 4.19 tree. The version digits use underscores because a dot is property dereferencing in a GitHub Actions expression and is rejected there. **Not validated end to end - see the section below before enabling** | <div align="center">`false`</div> |
+| FINASU_4_19_COMPAT | <div align="center">✅</div> | Apply [patches/FINASU_4.19_COMPAT.patch](patches/FINASU_4.19_COMPAT.patch), [patches/FINASU_SELINUX_419.patch](patches/FINASU_SELINUX_419.patch), [patches/FINASU_SELINUX_419_KERNEL.patch](patches/FINASU_SELINUX_419_KERNEL.patch) and [patches/KERNEL_VFS_COMPAT_4.19.patch](patches/KERNEL_VFS_COMPAT_4.19.patch) so FinaSU v1.8.0 can be compiled against a 4.19 tree. The version digits use underscores because a dot is property dereferencing in a GitHub Actions expression and is rejected there. **Not validated end to end - see the section below before enabling** | <div align="center">`false`</div> |
 > [!IMPORTANT]
 > FinaSU only trusts the manager APK whose size and signature match `KSU_EXPECTED_SIZE`/`KSU_EXPECTED_HASH`. Fill both in the config after building your own manager, otherwise the driver keeps its placeholder values and no manager is recognized.
 > [!NOTE]
@@ -180,24 +180,27 @@ A workflow to automatically build an Android kernel
 
 The kernel source used here is Linux 4.19. FinaSU v1.8.0 is written against newer
 kernels, so `FINASU_4_19_COMPAT` exists to carry the port. It is `false` by
-default because the port is **not validated**: no build was run, and at least one
-API gap is still open (see the table).
+default because the port is **not validated**: no build was run. The SELinux and
+fsnotify gaps are covered by the compatibility patches below; one unrelated gap
+(BTF parsing) remains.
 
-Two patches make up the port:
+Five patches make up the port:
 
 | Patch | What it changes |
 |-------|-----------------|
 | [patches/FINASU_4.19_COMPAT.patch](patches/FINASU_4.19_COMPAT.patch) | `task_work_add(current, cb, TWA_RESUME)` becomes `task_work_add(current, cb, true)` in `kernel/manager/dynamic_manager.c`, `kernel/manager/pkg_observer.c`, `kernel/policy/allowlist.c` and `kernel/supercall/supercall.c`. 4.19 spells the "run on return to userspace" case as `bool notify`, which is what `TWA_RESUME` means in 5.8+ |
+| [patches/FINASU_4.19_MODULE_NS.patch](patches/FINASU_4.19_MODULE_NS.patch) | Defines a guarded no-op `MODULE_IMPORT_NS()` fallback in `kernel/core/init.c` when the kernel does not provide one. Symbol namespaces only exist from Linux 5.4; FinaSU's VFS namespace import has no effect on this built-in 4.19 target |
+| [patches/FINASU_SELINUX_419.patch](patches/FINASU_SELINUX_419.patch) | The SELinux compatibility layer: `struct selinux_policy` is mapped onto the permanent `struct selinux_ss`, policies are committed in place under `policy_rwlock` while the kernel policy-load mutex is held, the `policydb` per-type arrays are grown as `flex_array`s, the pre-5.9 `filename_trans` tuple layout is used, SID lookups go through `sidtab_search_force()`, the fake status page uses the `struct selinux_ss` members, and `pkg_observer.c` implements the 4.19 `handle_event`/`free_mark` fsnotify operations |
+| [patches/FINASU_SELINUX_419_KERNEL.patch](patches/FINASU_SELINUX_419_KERNEL.patch) | Adds `selinux_policy_load_lock()`/`selinux_policy_load_unlock()` around the 4.19 security server. `security_load_policy()` holds the new mutex for its whole body, including the SID conversion and the old-policy save that happen outside `policy_rwlock`; the FinaSU editor holds it across duplicate → modify → commit. Without it a concurrent policy load and a FinaSU update can lose updates or free policy memory the loader is still reading |
 | [patches/KERNEL_VFS_COMPAT_4.19.patch](patches/KERNEL_VFS_COMPAT_4.19.patch) | Adds `path_umount()` (5.9) and `path_mount()` (5.6) to `fs/namespace.c` / `include/linux/mount.h`. Both wrap routines this tree already has: `path_umount()` reuses the checks of `ksys_umount()` plus `do_umount()`, and `path_mount()` covers only the `MS_PRIVATE \| MS_REC` form the driver uses (`do_change_type()`) and returns `-EINVAL` for anything else |
 
-Both patches were checked with `git apply --check` against the real FinaSU v1.8.0
+All patches were checked with `git apply --check` against the real FinaSU v1.8.0
 tree and against the real 4.19 files; nothing else was modified.
 
-Gaps that are **not** solved and will stop a 4.19 build:
+Gap that is **not** solved and will stop a 4.19 build:
 
 | Location | Why it does not compile on 4.19 |
 |----------|-------------------------------|
-| `kernel/manager/pkg_observer.c` | Uses the fsnotify v2 callback `handle_inode_event()`. 4.19's `struct fsnotify_ops` only provides `handle_event(group, inode, mask, data, data_type, file_name, cookie, iter_info)`, so the callback has to be rewritten, not renamed. Building with `CONFIG_KSU_DISABLE_MANAGER=y` avoids the file, at the cost of manager APK detection |
 | `kernel/infra/btf_parser.c` | Reads `.BTF` from the kernel image. This tree has the BTF headers but 4.19 has no `CONFIG_DEBUG_INFO_BTF`, so the section it looks for is never emitted |
 
 Also note that FinaSU's `kernel/Kbuild` refuses to build unless

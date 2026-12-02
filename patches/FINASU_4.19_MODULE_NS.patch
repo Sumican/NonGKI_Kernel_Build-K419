@@ -1,0 +1,19 @@
+diff --git a/kernel/core/init.c b/kernel/core/init.c
+index c6c1e41..9a92c22 100644
+--- a/kernel/core/init.c
++++ b/kernel/core/init.c
+@@ -337,6 +337,14 @@ module_exit(kernelsu_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("weishu");
+ MODULE_DESCRIPTION("Android KernelSU");
++/*
++ * MODULE_IMPORT_NS() was introduced with symbol namespaces in Linux 5.4.
++ * Pre-5.4 kernels have no namespace support and this driver is built in, so
++ * the import is a no-op there. Keep any definition provided by the kernel.
++ */
++#ifndef MODULE_IMPORT_NS
++#define MODULE_IMPORT_NS(ns)
++#endif
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+ MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
+ #else
