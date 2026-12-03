@@ -1,0 +1,17 @@
+diff --git a/kernel/infra/su_mount_ns.c b/kernel/infra/su_mount_ns.c
+index 5f6551b..9f42625 100644
+--- a/kernel/infra/su_mount_ns.c
++++ b/kernel/infra/su_mount_ns.c
+@@ -13,7 +13,12 @@
+ #include <linux/syscalls.h>
+ #include <linux/task_work.h>
+ #include <linux/version.h>
++// The MS_* mount flags moved from uapi/linux/fs.h into the separate
++// uapi/linux/mount.h in Linux 5.0. 4.19 keeps them in fs.h, which is already
++// included above, so the header is only needed from 5.0 onwards.
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 0, 0)
+ #include <uapi/linux/mount.h>
++#endif
+ 
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep
