@@ -1,7 +1,7 @@
 diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
 --- a/kernel/feature/selinux_hide.c
 +++ b/kernel/feature/selinux_hide.c
-@@ -6,9 +6,16 @@
+@@ -5,10 +5,11 @@
  #include <linux/ptrace.h>
  #include <linux/sched/task.h>
  #include "selinux/sepolicy.h"
@@ -13,7 +13,7 @@ diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
  #include <linux/cred.h>
  #include <linux/cpu.h>
  #include <linux/memory.h>
-@@ -39,6 +46,13 @@
+@@ -42,3 +43,10 @@
  #include "util.h"
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
