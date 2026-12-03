@@ -206,8 +206,12 @@ Manager app runs under the zygote filter - may see `reboot` refused by its own
 seccomp policy; rebooting from an unfiltered root shell is unaffected. Nothing
 else in the driver depends on the seccomp cache.
 
-All patches were checked with `git apply --check` against the real FinaSU v1.8.0
-tree and against the real 4.19 files; nothing else was modified.
+The E8.7 CI run successfully applied the kernel compatibility patches and the
+FinaSU patches through `FINASU_4.19_ALLOWLIST.patch`. It then rejected
+`FINASU_4.19_APP_PROFILE.patch` because its unified-diff hunk counts were
+incorrect. E8.8 corrects those counts; the next CI run must confirm that the
+patch applies and continue the compile. This is not yet a successful build or
+runtime validation.
 
 Gap that is **not** solved and will stop a 4.19 build:
 
