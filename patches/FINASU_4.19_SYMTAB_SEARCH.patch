@@ -1,0 +1,30 @@
+diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
+--- a/kernel/feature/selinux_hide.c
++++ b/kernel/feature/selinux_hide.c
+@@ -6,9 +6,16 @@
+ #include <linux/ptrace.h>
+ #include <linux/sched/task.h>
+ #include "selinux/sepolicy.h"
+ #include "selinux/selinux.h"
+ #include "ss/policydb.h"
++#include <linux/version.h>
+ #include <linux/audit.h>
+ #include <linux/capability.h>
+ #include <linux/cred.h>
+ #include <linux/cpu.h>
+ #include <linux/memory.h>
+@@ -39,6 +46,13 @@
+ #include "util.h"
+ 
++#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
++/*
++ * symtab_search() became a helper in Linux 5.9. Older SELinux trees keep
++ * symtab.table as a hashtab pointer, so use the underlying 4.19 API.
++ */
++#define symtab_search(s, name) hashtab_search((s)->table, name)
++#endif
++
+ static DEFINE_MUTEX(selinux_hide_mutex);
+ bool ksu_selinux_hide_enabled __read_mostly = false;
+ bool ksu_selinux_hide_running __read_mostly = false;
+ static bool ksu_selinux_hide_keep_backup __read_mostly = false;
