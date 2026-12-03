@@ -389,6 +389,9 @@ jobs:
             # allowlist.c also calls put_task_struct(); 4.19 needs its
             # declaration included explicitly rather than relying on transitive headers.
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_ALLOWLIST.patch
+            # Linux 4.19's struct seccomp has no filter_count member; FinaSU
+            # only resets it on kernels that gained the field in Linux 5.9.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_APP_PROFILE.patch
             # SELinux policy, fake status page and fsnotify compatibility. It
             # touches different files from FINASU_4.19_COMPAT.patch, so it is
             # applied after it to keep the port order explicit.
