@@ -823,8 +823,10 @@ jobs:
         DIAG_DIR="$GITHUB_WORKSPACE/kernel_workspace/build-diagnostics"
         mkdir -p "$DIAG_DIR"
         cp android-kernel/out/.config "$DIAG_DIR/kernel.config"
-        cp android-kernel/arch/arm64/configs/vendor/mt6768_defconfig "$DIAG_DIR/mt6768_defconfig"
-        cp android-kernel/arch/arm64/configs/vendor/selene.config "$DIAG_DIR/selene.config"
+        cp "android-kernel/arch/arm64/configs/$KERNEL_CONFIG_BASE" "$DIAG_DIR/base_defconfig"
+        if [ -n "$KERNEL_CONFIG_FRAGMENT_DIR" ]; then
+          cp "android-kernel/arch/arm64/configs/$KERNEL_CONFIG_FRAGMENT_DIR/$DEVICE.config" "$DIAG_DIR/device.config"
+        fi
         cp android-kernel/include/config/kernel.release "$DIAG_DIR/kernel.release" 2>/dev/null || true
         git -C android-kernel rev-parse HEAD > "$DIAG_DIR/kernel-source-commit.txt"
         {
