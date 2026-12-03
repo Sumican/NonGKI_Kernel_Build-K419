@@ -1,7 +1,7 @@
 diff --git a/kernel/sulog/event.c b/kernel/sulog/event.c
 --- a/kernel/sulog/event.c
 +++ b/kernel/sulog/event.c
-@@ -3,7 +3,7 @@
+@@ -3,6 +3,6 @@
  #include <linux/cred.h>
  #include <linux/gfp.h>
 -#include <linux/minmax.h>
