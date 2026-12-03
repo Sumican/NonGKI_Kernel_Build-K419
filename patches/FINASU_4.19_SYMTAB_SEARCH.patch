@@ -13,7 +13,7 @@ diff --git a/kernel/feature/selinux_hide.c b/kernel/feature/selinux_hide.c
  #include <linux/cred.h>
  #include <linux/cpu.h>
  #include <linux/memory.h>
-@@ -42,3 +43,10 @@
+@@ -42,3 +43,11 @@
  #include "util.h"
  
 +#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 9, 0)
