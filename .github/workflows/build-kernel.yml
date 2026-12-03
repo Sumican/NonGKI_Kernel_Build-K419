@@ -399,6 +399,10 @@ jobs:
             # task_pgrp()/task_session() helpers; 4.19 exposes them through
             # linux/sched/signal.h, which newer headers pulled in transitively.
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_SUPERCALL.patch
+            # symtab_search() was introduced in Linux 5.9. On 4.19, SELinux
+            # symtab.h exposes the hashtab pointer but not that helper, so map
+            # the lookup to the underlying hashtab_search() API.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_SYMTAB_SEARCH.patch
             # SELinux policy, fake status page and fsnotify compatibility. It
             # touches different files from FINASU_4.19_COMPAT.patch, so it is
             # applied after it to keep the port order explicit.
