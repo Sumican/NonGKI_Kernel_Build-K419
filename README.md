@@ -184,7 +184,7 @@ default because the port is **not validated**: no build was run. The SELinux and
 fsnotify gaps are covered by the compatibility patches below; one unrelated gap
 (BTF parsing) remains.
 
-Nine patches make up the port, applied in this order:
+Ten patches make up the port, applied in this order:
 
 | Patch | What it changes |
 |-------|-----------------|
@@ -196,6 +196,7 @@ Nine patches make up the port, applied in this order:
 | [patches/FINASU_4.19_SECCOMP.patch](patches/FINASU_4.19_SECCOMP.patch) | Compiles FinaSU's seccomp cache to no-ops when the kernel does not define `SECCOMP_ARCH_NATIVE_NR`. Linux 4.19 has no per-filter seccomp action cache (`struct action_cache` and the macro are 5.11+, backported to the Android common 5.10 kernels) and its `struct seccomp_filter` has no room for the bitmaps, so the driver cannot mirror the newer layout and the reboot allow-cache optimization is unavailable there |
 | [patches/FINASU_4.19_MOUNT_HEADER.patch](patches/FINASU_4.19_MOUNT_HEADER.patch) | Guards the `<uapi/linux/mount.h>` include in `kernel/infra/su_mount_ns.c` behind `LINUX_VERSION_CODE >= 5.0`. `uapi/linux/mount.h` was split out of `uapi/linux/fs.h` in Linux 5.0 and does not exist in 4.19, where `<linux/fs.h>` still provides the `MS_*` flags the file uses (`MS_PRIVATE`, `MS_REC`); no flag is redefined and the mount logic is untouched. The guard is version-based rather than a header probe, so a 4.19 tree that backported `uapi/linux/mount.h` would still skip the include and use the `fs.h` definitions; both headers define the same flags, so the result is identical |
 | [patches/FINASU_4.19_DYNAMIC_MANAGER.patch](patches/FINASU_4.19_DYNAMIC_MANAGER.patch) | Adds `#include <linux/sched/task.h>` to `kernel/manager/dynamic_manager.c`, which calls `put_task_struct()`. Linux 4.19 declares that helper in `linux/sched/task.h`; newer kernels reach it transitively through `<linux/sched.h>`. The include and all calls are otherwise unchanged |
+| [patches/FINASU_4.19_ALLOWLIST.patch](patches/FINASU_4.19_ALLOWLIST.patch) | Adds the same explicit `<linux/sched/task.h>` include to `kernel/policy/allowlist.c`, which also calls `put_task_struct()` and otherwise fails to compile against 4.19 |
 | [patches/FINASU_SELINUX_419.patch](patches/FINASU_SELINUX_419.patch) | The SELinux compatibility layer: `struct selinux_policy` is mapped onto the permanent `struct selinux_ss`, policies are committed in place under `policy_rwlock` while the kernel policy-load mutex is held, the `policydb` per-type arrays are grown as `flex_array`s, the pre-5.9 `filename_trans` tuple layout is used, SID lookups go through `sidtab_search_force()`, the fake status page uses the `struct selinux_ss` members, and `pkg_observer.c` implements the 4.19 `handle_event`/`free_mark` fsnotify operations |
 
 One optimisation is lost on 4.19: FinaSU can no longer pre-allow `reboot` in a
