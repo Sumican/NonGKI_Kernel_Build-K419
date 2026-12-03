@@ -816,6 +816,63 @@ jobs:
         [ -z "$KERNEL_NAME" ] && KERNEL_NAME="CustomKernel"
         echo "KERNEL_LOCALVERSION=${KERNEL_NAME}" >> $GITHUB_ENV
 
+    - name: Collect build diagnostics
+      if: env.CHECK_FILE_IS_OK == 'true'
+      run: |
+        cd $GITHUB_WORKSPACE/kernel_workspace
+        DIAG_DIR="$GITHUB_WORKSPACE/kernel_workspace/build-diagnostics"
+        mkdir -p "$DIAG_DIR"
+        cp android-kernel/out/.config "$DIAG_DIR/kernel.config"
+        cp android-kernel/arch/arm64/configs/vendor/mt6768_defconfig "$DIAG_DIR/mt6768_defconfig"
+        cp android-kernel/arch/arm64/configs/vendor/selene.config "$DIAG_DIR/selene.config"
+        cp android-kernel/include/config/kernel.release "$DIAG_DIR/kernel.release" 2>/dev/null || true
+        git -C android-kernel rev-parse HEAD > "$DIAG_DIR/kernel-source-commit.txt"
+        {
+          echo "DEVICE=$DEVICE"
+          echo "KERNEL_SOURCE=$KERNEL_SOURCE"
+          echo "KERNEL_SOURCE_BRANCH=$KERNEL_SOURCE_BRANCH"
+          echo "KERNEL_IMAGE_NAME=$KERNEL_IMAGE_NAME"
+          echo "KERNEL_CONFIG_BASE=$KERNEL_CONFIG_BASE"
+          echo "KERNEL_CONFIG_FRAGMENT_DIR=$KERNEL_CONFIG_FRAGMENT_DIR"
+          echo "TARGET_LABEL=$TARGET_LABEL"
+          echo "FINASU_BUILTIN=$FINASU_BUILTIN"
+          echo "FINASU_4_19_COMPAT=$FINASU_4_19_COMPAT"
+          echo "BUILD_BOOT_IMG=$BUILD_BOOT_IMG"
+          echo "SOURCE_BOOT_IMAGE=$SOURCE_BOOT_IMAGE"
+          echo "HAVE_SOURCE_BOOT_IMAGE=$HAVE_SOURCE_BOOT_IMAGE"
+          echo "FORMAT_MKBOOTING=$FORMAT_MKBOOTING"
+        } > "$DIAG_DIR/build-metadata.txt"
+        grep -E '^(CONFIG_(MACH_MT6768|TARGET_PRODUCT_SELENE|ARCH_MTK_PROJECT|BUILD_ARM64_APPENDED_DTB_IMAGE|BUILD_ARM64_DTB_OVERLAY_IMAGE|BUILD_ARM64_DTB_OVERLAY_IMAGE_NAMES|KALLSYMS|KALLSYMS_ALL|KSU|SECURITY|SECURITY_SELINUX|FTRACE|PSTORE|PSTORE_CONSOLE|PSTORE_RAM|CMDLINE|LOCALVERSION))' android-kernel/out/.config > "$DIAG_DIR/key-config.txt" || true
+        {
+          echo "=== Kernel image ==="
+          ls -l "android-kernel/out/arch/arm64/boot/$KERNEL_IMAGE_NAME"
+          sha256sum "android-kernel/out/arch/arm64/boot/$KERNEL_IMAGE_NAME"
+          echo
+          echo "=== Source boot image ==="
+          if [ -f boot-source.img ]; then
+            ls -l boot-source.img
+            sha256sum boot-source.img
+          else
+            echo "No source boot image supplied to this build"
+          fi
+          echo
+          echo "=== Repacked boot image ==="
+          if [ -n "$BOOT_IMAGE_FILE" ] && [ -f "$BOOT_IMAGE_FILE" ]; then
+            ls -l "$BOOT_IMAGE_FILE"
+            sha256sum "$BOOT_IMAGE_FILE"
+          else
+            echo "No boot image was generated"
+          fi
+        } > "$DIAG_DIR/image-metadata.txt"
+        echo "Collected build diagnostics:"
+        find "$DIAG_DIR" -maxdepth 1 -type f -printf '%f %s bytes\n' | sort
+
+    - name: Upload build diagnostics
+      if: env.CHECK_FILE_IS_OK == 'true'
+      uses: actions/upload-artifact@v6
+      with:
+        name: ${{ env.KERNEL_IDENTITY != '' && format('{0}-{1}{2}-{3}-diagnostics', env.KERNEL_IDENTITY, env.DEVICE_PRETTY, env.TARGET_SUFFIX, env.TARGET_LABEL) || format('build-diagnostics-{0}{1}-{2}-{3}', env.DEVICE, env.TARGET_SUFFIX, env.TARGET_LABEL, env.BUILD_TIME) }}
+        path: kernel_workspace/build-diagnostics/
     - name: Upload AnyKernel3
       if: env.USE_ANYKERNEL3 == 'true' && env.CHECK_FILE_IS_OK == 'true'
       uses: actions/upload-artifact@v6
