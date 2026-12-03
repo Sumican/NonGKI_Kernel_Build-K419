@@ -184,7 +184,7 @@ default because the port is **not validated**: no build was run. The SELinux and
 fsnotify gaps are covered by the compatibility patches below; one unrelated gap
 (BTF parsing) remains.
 
-Twelve patches make up the port, applied in this order:
+Thirteen patches make up the port, applied in this order:
 
 | Patch | What it changes |
 |-------|-----------------|
@@ -199,6 +199,7 @@ Twelve patches make up the port, applied in this order:
 | [patches/FINASU_4.19_ALLOWLIST.patch](patches/FINASU_4.19_ALLOWLIST.patch) | Adds the same explicit `<linux/sched/task.h>` include to `kernel/policy/allowlist.c`, which also calls `put_task_struct()` and otherwise fails to compile against 4.19 |
 | [patches/FINASU_4.19_APP_PROFILE.patch](patches/FINASU_4.19_APP_PROFILE.patch) | Guards the reset of `current->seccomp.filter_count` in `kernel/policy/app_profile.c` with a Linux 5.9 version check. The field was added to `struct seccomp` in 5.9 and is absent from 4.19, so the reset is omitted only on older kernels |
 | [patches/FINASU_4.19_SULOG.patch](patches/FINASU_4.19_SULOG.patch) | Replaces the unavailable `<linux/minmax.h>` include in `kernel/sulog/event.c` with `<linux/kernel.h>`, which provides the `min()` / `min_t()` macros on Linux 4.19; the event logic is unchanged |
+| [patches/FINASU_4.19_SUPERCALL.patch](patches/FINASU_4.19_SUPERCALL.patch) | Adds `<linux/sched/signal.h>` to `kernel/supercall/dispatch.c`. On Linux 4.19 this header exposes `task_pgrp()` and `task_session()`, and includes `linux/sched/task.h` for `tasklist_lock` and `init_task`; newer kernels had supplied these declarations transitively |
 | [patches/FINASU_SELINUX_419.patch](patches/FINASU_SELINUX_419.patch) | The SELinux compatibility layer: `struct selinux_policy` is mapped onto the permanent `struct selinux_ss`, policies are committed in place under `policy_rwlock` while the kernel policy-load mutex is held, the `policydb` per-type arrays are grown as `flex_array`s, the pre-5.9 `filename_trans` tuple layout is used, SID lookups go through `sidtab_search_force()`, the fake status page uses the `struct selinux_ss` members, and `pkg_observer.c` implements the 4.19 `handle_event`/`free_mark` fsnotify operations |
 
 One optimisation is lost on 4.19: FinaSU can no longer pre-allow `reboot` in a
@@ -208,11 +209,16 @@ seccomp policy; rebooting from an unfiltered root shell is unaffected. Nothing
 else in the driver depends on the seccomp cache.
 
 The E8.8 CI run applied the compatibility patches, including
-`FINASU_4.19_APP_PROFILE.patch`, and reached FinaSU compilation. Compilation
-then stopped at `kernel/sulog/event.c` because Linux 4.19 does not provide
-`<linux/minmax.h>`. E8.9 adds a targeted include compatibility patch for that
-file. The next CI run must confirm the patch applies and compilation continues;
-this is not yet a successful build or runtime validation.
+`FINASU_4.19_APP_PROFILE.patch`, and reached FinaSU compilation. It stopped at
+`kernel/sulog/event.c` because Linux 4.19 does not provide
+`<linux/minmax.h>`. E8.9 added the targeted include compatibility patch, and
+the E8.9 CI run confirmed that `sulog/event.o` compiled. That run then stopped
+at `kernel/supercall/dispatch.c`: the file used `tasklist_lock`,
+`init_task`, `task_pgrp()` and `task_session()` without including the
+4.19 scheduler signal declarations. E8.10 adds
+`FINASU_4.19_SUPERCALL.patch` for that missing header. The next CI run must
+confirm the patch applies and compilation continues; this is not yet a
+successful build or runtime validation.
 
 Gap that is **not** solved and will stop a 4.19 build:
 
