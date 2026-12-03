@@ -180,9 +180,9 @@ A workflow to automatically build an Android kernel
 
 The kernel source used here is Linux 4.19. FinaSU v1.8.0 is written against newer
 kernels, so `FINASU_4_19_COMPAT` exists to carry the port. It is `false` by
-default because the port is **not validated**: no build was run. The SELinux and
-fsnotify gaps are covered by the compatibility patches below; one unrelated gap
-(BTF parsing) remains.
+default because the port is **not validated**: CI build attempts have not yet
+completed successfully. The SELinux and fsnotify gaps are covered by the
+compatibility patches below; one unrelated gap (BTF parsing) remains.
 
 Fifteen patches make up the port, applied in this order:
 
