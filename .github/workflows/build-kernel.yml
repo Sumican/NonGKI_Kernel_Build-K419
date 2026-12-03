@@ -392,6 +392,9 @@ jobs:
             # Linux 4.19's struct seccomp has no filter_count member; FinaSU
             # only resets it on kernels that gained the field in Linux 5.9.
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_APP_PROFILE.patch
+            # seccomp_filter_release() replaced put_seccomp_filter() in Linux 5.9;
+            # on 4.19 the old helper performs the same filter-reference release.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_SECCOMP_RELEASE.patch
             # Linux 4.19 provides min()/min_t() through linux/kernel.h; the
             # standalone linux/minmax.h header is absent until newer kernels.
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_SULOG.patch
