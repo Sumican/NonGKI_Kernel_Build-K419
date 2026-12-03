@@ -372,6 +372,10 @@ jobs:
             # MODULE_IMPORT_NS() unconditionally, so this tree needs the
             # guarded no-op fallback before the SELinux patch is applied.
             git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_MODULE_NS.patch
+            # Linux 4.19 predates ->iopoll() (5.1) and ->remap_file_range()
+            # (4.20). The wrapper only forwards operations the running kernel
+            # defines, so this patch gates those two and leaves them unset.
+            git -C "$KSU_DIR" apply $GITHUB_WORKSPACE/patches/FINASU_4.19_FILE_WRAPPER.patch
             # SELinux policy, fake status page and fsnotify compatibility. It
             # touches different files from FINASU_4.19_COMPAT.patch, so it is
             # applied after it to keep the port order explicit.
