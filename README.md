@@ -184,7 +184,7 @@ default because the port is **not validated**: no build was run. The SELinux and
 fsnotify gaps are covered by the compatibility patches below; one unrelated gap
 (BTF parsing) remains.
 
-Fourteen patches make up the port, applied in this order:
+Fifteen patches make up the port, applied in this order:
 
 | Patch | What it changes |
 |-------|-----------------|
@@ -198,6 +198,7 @@ Fourteen patches make up the port, applied in this order:
 | [patches/FINASU_4.19_DYNAMIC_MANAGER.patch](patches/FINASU_4.19_DYNAMIC_MANAGER.patch) | Adds `#include <linux/sched/task.h>` to `kernel/manager/dynamic_manager.c`, which calls `put_task_struct()`. Linux 4.19 declares that helper in `linux/sched/task.h`; newer kernels reach it transitively through `<linux/sched.h>`. The include and all calls are otherwise unchanged |
 | [patches/FINASU_4.19_ALLOWLIST.patch](patches/FINASU_4.19_ALLOWLIST.patch) | Adds the same explicit `<linux/sched/task.h>` include to `kernel/policy/allowlist.c`, which also calls `put_task_struct()` and otherwise fails to compile against 4.19 |
 | [patches/FINASU_4.19_APP_PROFILE.patch](patches/FINASU_4.19_APP_PROFILE.patch) | Guards the reset of `current->seccomp.filter_count` in `kernel/policy/app_profile.c` with a Linux 5.9 version check. The field was added to `struct seccomp` in 5.9 and is absent from 4.19, so the reset is omitted only on older kernels |
+| [patches/FINASU_4.19_SECCOMP_RELEASE.patch](patches/FINASU_4.19_SECCOMP_RELEASE.patch) | Uses `put_seccomp_filter()` instead of `seccomp_filter_release()` on kernels before 5.9. Linux 4.19 exposes the former API; the latter was introduced in 5.9. In `disable_seccomp()`, FinaSU copies the task before clearing its filter, so the 4.19 helper drops the copied task's filter reference |
 | [patches/FINASU_4.19_SULOG.patch](patches/FINASU_4.19_SULOG.patch) | Replaces the unavailable `<linux/minmax.h>` include in `kernel/sulog/event.c` with `<linux/kernel.h>`, which provides the `min()` / `min_t()` macros on Linux 4.19; the event logic is unchanged |
 | [patches/FINASU_4.19_SUPERCALL.patch](patches/FINASU_4.19_SUPERCALL.patch) | Adds `<linux/sched/signal.h>` to `kernel/supercall/dispatch.c`. On Linux 4.19 this header exposes `task_pgrp()` and `task_session()`, and includes `linux/sched/task.h` for `tasklist_lock` and `init_task`; newer kernels had supplied these declarations transitively |
 | [patches/FINASU_4.19_SYMTAB_SEARCH.patch](patches/FINASU_4.19_SYMTAB_SEARCH.patch) | Defines the pre-5.9 `symtab_search()` compatibility macro in `kernel/feature/selinux_hide.c`, forwarding lookup to the 4.19 `hashtab_search((s)->table, name)` API. Linux 4.19's SELinux `symtab.h` has the pointer-backed `struct symtab` but does not declare `symtab_search()`; the helper was introduced in 5.9 |
@@ -222,7 +223,11 @@ confirmed that `supercall/dispatch.c` passed compilation and then stopped in
 `feature/selinux_hide.c`: Linux 4.19 does not declare `symtab_search()`,
 which was introduced in Linux 5.9. E8.11 adds
 `FINASU_4.19_SYMTAB_SEARCH.patch`, mapping that lookup to the 4.19
-`hashtab_search()` API. This is a targeted compile fix, not a successful
+`hashtab_search()` API. The E8.11 CI run then reached the final `vmlinux`
+link and failed because `app_profile.c` referenced `seccomp_filter_release`,
+which Linux 4.19 does not provide. E8.12 adds
+`FINASU_4.19_SECCOMP_RELEASE.patch`, using the 4.19 `put_seccomp_filter()`
+API for the copied task. This is a targeted compatibility fix, not a successful
 build or runtime validation.
 
 Gap that is **not** solved and will stop a 4.19 build:
